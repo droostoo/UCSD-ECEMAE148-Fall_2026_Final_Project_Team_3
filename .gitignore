@@ -1,13 +1,20 @@
-#Python virtual environment
-.venv/
+# ROS2 generated files
+ros2_ws/build/
+ros2_ws/install/
+ros2_ws/log/
+
+# Python
 __pycache__/
 *.pyc
+.venv/
+venv/
 
-# MkDocs build directory
+# MkDocs
 site/
 
-#Editor settings
-.vscode/
-
-#Environment files
+# Credentials
 .env
+*.pem
+
+# Logs
+*.log
