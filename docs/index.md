@@ -51,6 +51,12 @@ Follow our testing process, performance evaluations, and final demonstration.
 
 [View Testing Results](testing.md)
 
+### Development Progress
+
+View our development journey
+
+[View Progress](progress.md)
+
 ---
 
 ## Project Development
