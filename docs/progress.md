@@ -30,4 +30,8 @@
 - Established remote development using VS Code
 - Verified access to Pi and Docker dev environment
 - Created emergency_manager_node that publishes to emergency/status the status of the robot using JSON
-- Had an issue with building, had to remove the existing package specific build and install and then rebuild with colcon build
+    - Had an issue with building, had to remove the existing package specific build and install and then rebuild with colcon build
+- Point One GPS receiver integrated into Emergency Manager using nmea_navsat_driver package
+    - Subscribed to /fix topic to get fix status 
+    - Live lat and long data implemented into emergency manager node reporting
+    - 

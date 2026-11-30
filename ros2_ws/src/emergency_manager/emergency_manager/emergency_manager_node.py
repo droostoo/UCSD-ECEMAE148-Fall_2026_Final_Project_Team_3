@@ -1,8 +1,11 @@
-
 import rclpy
 from rclpy.node import Node
 from std_msgs.msg import String
 import json
+from sensor_msgs.msg import NavSatFix, NavSatStatus
+from rclpy.qos import qos_profile_sensor_data
+import math
+import time
 
 
 class EmergencyManager(Node):
@@ -22,6 +25,8 @@ class EmergencyManager(Node):
         self.target_longitude = None
         self.distance_remaining = None
         self.gps_fix = False
+        self.last_gps_update = None
+        self.gps_timeout = 3.0
 
         # Vehicle information
         self.speed = None
@@ -37,6 +42,14 @@ class EmergencyManager(Node):
             10
         )
 
+        # Subscribe to GPS position
+        self.gps_subscriber = self.create_subscription(
+            NavSatFix,
+            '/fix',
+            self.gps_callback,
+        qos_profile_sensor_data
+        )
+
         # Publish status every second
         self.timer = self.create_timer(
             1.0,
@@ -47,7 +60,37 @@ class EmergencyManager(Node):
             'Emergency Manager initialized'
         )
 
+    def gps_callback(self, msg):
+
+        self.last_gps_update = time.monotonic()
+
+        # Verify GPS fix and coordinate validity
+        self.gps_fix = (
+            msg.status.status >= NavSatStatus.STATUS_FIX
+            and math.isfinite(msg.latitude)
+            and math.isfinite(msg.longitude)
+            and -90.0 <= msg.latitude <= 90.0
+            and -180.0 <= msg.longitude <= 180.0
+        )
+
+        if self.gps_fix:
+            self.current_latitude = msg.latitude
+            self.current_longitude = msg.longitude
+
+        else:
+            self.current_latitude = None
+            self.current_longitude = None
+    
     def publish_status(self):
+
+        # Detect stale GPS information
+        if (
+            self.last_gps_update is None
+            or time.monotonic() - self.last_gps_update > self.gps_timeout
+        ):
+            self.gps_fix = False
+            self.current_latitude = None
+            self.current_longitude = None
 
         status = {
             'timestamp': self.get_clock().now().nanoseconds / 1e9,

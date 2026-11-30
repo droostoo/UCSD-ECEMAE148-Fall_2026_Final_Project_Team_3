@@ -43,3 +43,23 @@ To monitor the published status:
 ```bash
 ros2 topic echo /emergency/status --full-length
 ```
+
+## GPS Integration
+
+The vehicle uses the ROS 2 `nmea_navsat_driver` package to interface with the Point One GPS receiver.
+
+| Parameter | Configuration |
+|---|---|
+| GPS receiver | Point One |
+| Baud rate | 115200 |
+| Serial device | `/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0` |
+| ROS 2 topic | `/fix` |
+| Message type | `sensor_msgs/msg/NavSatFix` |
+| GPS timeout | 3 seconds |
+| Status reporting frequency | 1 Hz |
+
+The Emergency Manager subscribes to the GPS topic and validates incoming coordinates before incorporating them into `/emergency/status`.
+
+If GPS messages stop arriving for more than three seconds, the Emergency Manager invalidates the GPS fix and clears the current coordinates. Reporting automatically resumes when valid GPS messages are received again.
+
+Altitude is excluded from emergency status reports because the vehicle currently operates using two-dimensional ground navigation.
