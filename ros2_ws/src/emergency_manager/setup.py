@@ -24,6 +24,7 @@ setup(
     },
     entry_points={
         'console_scripts': [
+            'emergency_manager_node = emergency_manager.emergency_manager_node:main',
         ],
     },
 )
