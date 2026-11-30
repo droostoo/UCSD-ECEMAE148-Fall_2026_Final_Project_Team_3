@@ -34,4 +34,10 @@
 - Point One GPS receiver integrated into Emergency Manager using nmea_navsat_driver package
     - Subscribed to /fix topic to get fix status 
     - Live lat and long data implemented into emergency manager node reporting
-    - 
+- Emergency destination reception implemented
+    - Created /emergency/destination subscriber 
+    - Utilized sensor_msgs/msg/NavSatFix for target coordinates
+    - Distance calculation using Haversine Formula 
+        - Calculates distance to target GPS coordinates in meters
+    - Target coordinates remain stored during GPS interruptions
+    - Robot recovers previous state upon GPS interruptions

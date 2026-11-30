@@ -50,6 +50,14 @@ class EmergencyManager(Node):
         qos_profile_sensor_data
         )
 
+        # Subscribe to emergency destination coordinates
+        self.destination_subscriber = self.create_subscription(
+            NavSatFix,
+            '/emergency/destination',
+            self.destination_callback,
+            10
+        )
+
         # Publish status every second
         self.timer = self.create_timer(
             1.0,
@@ -80,6 +88,73 @@ class EmergencyManager(Node):
         else:
             self.current_latitude = None
             self.current_longitude = None
+
+    def destination_callback(self, msg):
+
+        # Validate destination coordinates
+        if not (
+            math.isfinite(msg.latitude)
+            and math.isfinite(msg.longitude)
+            and -90.0 <= msg.latitude <= 90.0
+            and -180.0 <= msg.longitude <= 180.0
+        ):
+            self.get_logger().warning(
+                'Invalid destination coordinates received'
+            )
+            return
+
+        self.target_latitude = msg.latitude
+        self.target_longitude = msg.longitude
+
+        self.mission_state = 'DESTINATION_RECEIVED'
+        self.status_message = 'Emergency destination received'
+
+        self.get_logger().info(
+            f'Destination received: '
+            f'{self.target_latitude}, '
+            f'{self.target_longitude}'
+        )
+
+    def calculate_distance(self):
+
+        # Ensure both positions are available
+        if (
+            not self.gps_fix
+            or self.current_latitude is None
+            or self.current_longitude is None
+            or self.target_latitude is None
+            or self.target_longitude is None
+        ):
+            return None
+
+        earth_radius = 6371000.0
+
+        # Convert coordinates from degrees to radians
+        lat1 = math.radians(self.current_latitude)
+        lon1 = math.radians(self.current_longitude)
+
+        lat2 = math.radians(self.target_latitude)
+        lon2 = math.radians(self.target_longitude)
+
+        delta_lat = lat2 - lat1
+        delta_lon = lon2 - lon1
+
+        # Haversine formula
+        a = (
+            math.sin(delta_lat / 2) ** 2
+            + math.cos(lat1)
+            * math.cos(lat2)
+            * math.sin(delta_lon / 2) ** 2
+        )
+
+        a = max(0.0, min(1.0, a))
+
+        distance = (
+            2 * earth_radius
+            * math.asin(math.sqrt(a))
+        )
+
+        return round(distance, 2)
     
     def publish_status(self):
 
@@ -91,6 +166,9 @@ class EmergencyManager(Node):
             self.gps_fix = False
             self.current_latitude = None
             self.current_longitude = None
+        
+        #Update distance to emergency destination
+        self.distance_remaining = self.calculate_distance()
 
         status = {
             'timestamp': self.get_clock().now().nanoseconds / 1e9,

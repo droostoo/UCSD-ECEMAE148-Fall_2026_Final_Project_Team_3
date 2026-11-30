@@ -63,3 +63,17 @@ The Emergency Manager subscribes to the GPS topic and validates incoming coordin
 If GPS messages stop arriving for more than three seconds, the Emergency Manager invalidates the GPS fix and clears the current coordinates. Reporting automatically resumes when valid GPS messages are received again.
 
 Altitude is excluded from emergency status reports because the vehicle currently operates using two-dimensional ground navigation.
+
+## Emergency Destination Management
+
+The Emergency Manager receives target GPS coordinates through the `/emergency/destination` ROS 2 topic using the `sensor_msgs/msg/NavSatFix` message type.
+
+Incoming coordinates are validated before being stored. Upon receiving a valid destination, the mission state transitions from `IDLE` to `DESTINATION_RECEIVED`.
+
+The Haversine formula is used to calculate the straight-line surface distance between the vehicle's current GPS position and the emergency destination.
+
+Distance calculations are updated at 1 Hz and included in the `/emergency/status` JSON message.
+
+If GPS reception is interrupted, the target coordinates remain stored while the remaining distance is invalidated. Distance calculations automatically resume when a valid GPS fix is recovered.
+
+Receiving a destination does not currently activate vehicle motion.
