@@ -41,3 +41,28 @@
         - Calculates distance to target GPS coordinates in meters
     - Target coordinates remain stored during GPS interruptions
     - Robot recovers previous state upon GPS interruptions
+
+## Dec 1, 2026
+<img src="imgs\rover_cover.png">
+
+### Updates on Emergency Response Robot:
+
+- Finished GPS laps
+- Created `emergency_manager_node.py` 
+    - Publish the gps status
+    - Subscribe to `NavSatFix/fix`
+    - Subscribe to `/emergency/destination`
+    - Receive a GPS coordinate and calculate the distance to the target coordinate from where the robot is at
+
+
+### Obstacles and Hindrances
+
+- The Rain
+
+
+### Next Steps:
+
+- Test Test Test
+
+
+<img src="imgs\12-1_Gantt_chart.png">
