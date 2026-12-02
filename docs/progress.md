@@ -17,6 +17,22 @@
 - Built new ROS 2 workspace in our Docker environment
 - Created emergency_manager Python package
 
+## Nov 19, 2026 - Odometry Calibration
+*Contributor: Yozawin Sanguansin*
+
+- Switched from the class calibration values to my own, measured on our car
+    - Wrote calib_drive.py to run fixed-speed straights and fixed-steering circles while logging VESC and GPS data, and calib_fit.py to fit the values
+    - Speed fitted against GPS Doppler speed: speed_to_erpm_gain 4179.23, offset 256.33 (class: 4921.82, 93.59), error 0.013 m/s over 0.67 to 2.10 m/s
+        - Class values under-read our speed by about 12%
+    - Steering fitted from turning circles measured by GPS and tape measure: steering_angle_to_servo_gain -1.0564, offset 0.5038 (class: +1.2135, 0.4), error 0.6 degrees
+        - Class values had the steering direction reversed for our car
+    - Measured wheelbase 0.317 m (class: 0.34 m)
+    - Valid range: about 8 degrees of steering each way (servo 0.35 to 0.65), forward speeds 0.67 to 2.10 m/s
+    - apply_calibration.sh writes the calibrated values into vesc_odom.yaml
+- Switched from the class /cmd_vel driver to my Ackermann motor setup (vesc_odom.launch.py)
+    - Commands on /drive in real units: speed in m/s, steering angle in radians
+    - Publishes wheel odometry on /odom
+
 ## Nov 22, 2026
 - Visualized LIDAR data with RVIZ
 - Implemented YOLO AI camera detection model trained on COCO dataset
@@ -53,6 +69,33 @@
     - Subscribe to `NavSatFix/fix`
     - Subscribe to `/emergency/destination`
     - Receive a GPS coordinate and calculate the distance to the target coordinate from where the robot is at
+
+
+### Sensor Fusion, LIDAR and Diagnostics
+*Contributor: Yozawin Sanguansin*
+
+- Sensor diagnostics
+    - Wrote a read-only script (sensor_diag.py) that reports what the LIDAR and OAK-D Lite provide and which ROS packages are installed
+    - LIDAR: LD06/LD19 family, 10 scans per second, about 500 points per scan
+    - OAK-D Lite: 640x480 depth at 29 frames per second, no IMU
+    - Motor controller (Autoro AESC V6.7) reports all-zero IMU data
+- Hardware changes
+    - Tilted the camera from about 20 degrees down to about 9 degrees down so it sees people and landmarks as well as the ground
+    - Measured the LIDAR, camera and GPS antenna positions from the rear axle
+    - Tidied wiring out of the LIDAR scan plane
+- Sensor fusion (fusion folder)
+    - Fused VESC wheel odometry and GPS using robot_localization: a local filter (wheels) and a global filter (wheels + GPS)
+    - Verified the local filter indoors with the wheels off the ground
+    - Found and fixed a standstill drift of -0.06 m/s caused by the ERPM offset in the speed calibration
+    - Found that vesc_to_odom publishes nothing until it receives a steering command, added an automatic wake-up
+    - GPS position and heading not yet tested outdoors
+- LIDAR
+    - Verified scan orientation (0 degrees = ahead, +90 = left)
+    - Measured which directions hit the car itself and added a filter that removes 158 to 191 degrees
+    - Wrote a slam_toolbox mapping launch (not yet run)
+- Tooling
+    - Connected the car to home Wi-Fi for remote work
+    - Installed foxglove_bridge in the container for 3D visualization
 
 
 ### Obstacles and Hindrances
