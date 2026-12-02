@@ -18,3 +18,9 @@ site/
 
 # Logs
 *.log
+
+# Local sensor test output (not for the repo)
+oak_rgb.jpg
+oak_depth.png
+sensor_report.txt
+*.bak

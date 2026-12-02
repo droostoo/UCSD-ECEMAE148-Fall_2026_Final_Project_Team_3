@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+map*.png
+map*_info.txt
