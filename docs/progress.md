@@ -59,7 +59,8 @@
     - Robot recovers previous state upon GPS interruptions
 
 ## Dec 1, 2026
-<img src="imgs\rover_cover.png">
+
+![](imgs/rover_cover.png)
 
 ### Updates on Emergency Response Robot:
 
@@ -107,5 +108,4 @@
 
 - Test Test Test
 
-
-<img src="imgs\12-1_Gantt_chart.png">
+![](imgs/12-1_Gantt_chart.png)
