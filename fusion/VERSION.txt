@@ -1,0 +1,295 @@
+fusion v36 - 2026-12-03
+
+NO CALIBRATED VALUE CHANGED (steering centre 0.5112, wheel model, mounts, TX15 limits as v35).
+
+RENAMED (you asked for this on 3 Dec):
+  bringup.launch.py  ->  godspeed.launch.py
+  mapping.launch.py  ->  localizer2.launch.py
+  switch mapping     ->  localizer2         (mapping:=true still works as the old name)
+  Deploying does not delete files: run the cleanup command below once, or the old
+  bringup.launch.py and mapping.launch.py stay on the car with v35's behaviour.
+
+NEW DEFAULTS (you asked):
+  imu      true   (was false)
+  camera   true   (was false)
+
+NEW: STARTUP COUNTDOWN (startup_guard.py, on by default; countdown:=false leaves it out)
+  After launching, the terminal counts down "HANDS OFF THE CAR  12 s  waiting for: ..." and
+  then says READY with how long each part took. It waits for the parts this launch started:
+  motors, filter 1, LiDAR, gyro zero (needs the car still ~2 s), localizer 2's first map,
+  camera. READY when all are up and at least 5 s have passed, or at 60 s saying what never
+  started. Starts counting from 15 s (countdown_s); if everything is up sooner it finishes
+  early. In Foxglove: tick /startup/marker in the 3D panel for a red HANDS OFF / green READY
+  above the car. Settings: startup_guard in config/fusion.yaml.
+  WHAT BEHAVES DIFFERENTLY: with teleop:=true the TX15 does nothing until READY (rc_teleop
+  holds STOP, then the usual centre-the-throttle re-arm). If READY never comes in 90 s,
+  driving is allowed anyway with a warning.
+  imu_reader.py also publishes /imu/zeroed (True once the gyro is zeroed).
+
+ALSO CHANGED, because the IMU is now on by default:
+  fusion_helpers.py  If /imu/data stops for 0.5 s (IMU unplugged, reader stopped), the
+                     wheels' turn rate gets its normal uncertainty back, so the filters turn
+                     with the steering again. Before, with imu:=true and no IMU, the filters
+                     would have hardly turned at all. While the gyro sends: same as v35.
+
+TESTED HERE with stand-in ROS: the countdown (early finish, late parts, giving up), the
+TX15 hold and its timeout, the gyro-to-steering fallback, /imu/zeroed, and which programs
+each switch combination starts. NOT yet run on the car. The 15 s is a first guess: the
+READY line gives the real times.
+
+CLEANUP ON THE CAR (container, once, after deploying v36). Moves the renamed-away files out
+of the repo folder; nothing is deleted:
+  mkdir -p /home/projects/fusion_old_files/config
+  cd /home/projects/final_project/fusion
+  for f in bringup.launch.py mapping.launch.py config/replay.yaml; do [ -e "$f" ] && mv -v "$f" /home/projects/fusion_old_files/"$f"; done
+
+---------------------------------------------------------------------------------------
+fusion v35 - 2026-12-02
+
+(v35 notes) NO CALIBRATED VALUE CHANGED, AND NOTHING BEHAVES DIFFERENTLY UNLESS YOU ADD camera_grid:=true.
+
+NEW: the first camera layer - obstacles from depth.
+  obstacle_grid.py     depth image -> /camera/obstacle_grid (map layer, 10 cm cells:
+                       obstacle / seen and clear / not known) and /camera/obstacle_points.
+                       A cell becomes an obstacle after 3 depth frames agree, and is cleared
+                       when the camera sees past it or sees ground there.
+  bringup.launch.py    new switch camera_grid (default false). Use it with camera:=true and
+                       mapping:=true:
+                         ... teleop:=true mapping:=true camera:=true camera_grid:=true floor_filter:=true imu:=true
+  config/fusion.yaml   section obstacle_grid (range, heights, votes).
+
+  Why it does not look for the floor in the image: the depth check of 2 Dec showed the
+  apartment floor returns almost no depth (only 33% of the image had any, and the plane it
+  found was not the floor). Height above the ground comes from the calibrated camera mount
+  and the car's position instead.
+  Limits: depth used to 4 m; low objects only close up (about 8 cm at 1 m, 14 cm at 3 m);
+  hard braking tilts the car and can make false obstacles on textured ground until the
+  IMU's tilt is used here; the camera delivered only about 3 depth frames a second on
+  2 Dec, so an obstacle takes about a second to appear.
+
+TESTED HERE on simulated scenes and a simulated depth image with stand-in ROS: several
+frames needed, flicker and stray points rejected, a removed object cleared, tilt error of
+1.5 deg tolerated, obstacles land where they are. NOT yet run on the car. Every number
+in the obstacle_grid section is a first estimate.
+
+---------------------------------------------------------------------------------------
+fusion v34 - 2026-12-02
+
+(v34 notes) NO CALIBRATED VALUE CHANGED (steering centre 0.5112, wheel model, mounts, TX15 limits as v33).
+
+WHAT BEHAVES DIFFERENTLY (you asked for this on 2 Dec):
+  mapping:=true now runs a second Kalman filter, the MAP FILTER (ekf_map), which sets the
+  car's position on the map instead of slam_toolbox alone:
+      SLAM position + wheels + gyro (imu:=true)            always
+      + GPS position and GPS course                        by itself, only while usable
+  bringup.launch.py map_filter:=false gives the v33 behaviour back (slam_toolbox alone).
+  Settings and every uncertainty: config/map_filter.yaml (was config/replay.yaml).
+
+  GPS needs no switch. While mapping, the GPS driver starts if the receiver is plugged in
+  (bringup's gps switch is now auto / true / false; gps:=true global_ekf:=true works as
+  before). gps_to_map.py then decides, fix by fix:
+      NO FIX     no position (indoors)                                    -> not used
+      POOR       fix-to-fix steps do not match the car's own motion,
+                 or the position stands still while the car drives        -> not used
+      LINING UP  good fix, but GPS (east/north) has not yet been laid over
+                 the SLAM map; needs about 25 m of driving                -> not used yet
+      IN USE     passed to the map filter
+  It never compares GPS with where the filter thinks the car is, so a drifted filter cannot
+  lock GPS out (the 37 m problem of 2 Dec). The log and /gps/map_status say which state.
+
+  In the open, where the LiDAR sees too little (under 60 readings, or fewer than 4 of 12
+  directions), the SLAM position is passed on as very uncertain, so GPS + wheels + gyro
+  carry the position there.
+
+  The map's axes are SLAM's (where and which way the car started), not east/north.
+  New topics: /odometry/map (the map filter's answer), /gps/map_pose, /gps/map_heading,
+  /gps/map_status.
+
+WHAT WAS TESTED AND WHAT WAS NOT:
+  On the car (2 Dec, as a replay of apartment_imu1): SLAM + wheels + gyro in this filter.
+  It ended within 2 deg and 1 cm of slam_toolbox alone, with smaller corrections.
+  Here, on simulated drives and stand-in ROS: the GPS decisions (no fix, jumping fix,
+  frozen fix, lining up, a drifted filter), the LiDAR-coverage rule, and which programs
+  each launch combination starts.
+  NOT yet run on the car: the live map filter in bringup, real GPS through gps_to_map into
+  the filter, and the LiDAR-coverage thresholds outdoors. Those numbers are first estimates.
+
+ALSO: compare_runs.py now shows whether a run used the wheel model and the gyro (the table
+of 2 Dec said "raw" for runs that had the model on). replay.launch.py setup:=slam_ekf is
+this same filter, and plays /fix and /vel when the recording has them.
+
+---------------------------------------------------------------------------------------
+fusion v33 - 2026-12-02
+
+(v33 notes) NO CALIBRATED VALUE CHANGED. This package carries v32's values: steering centre 0.5112,
+wheel model left x1.018 / right x1.070 / tight-turn extra 0.6 / distance x1.046,
+TX15 steering limit 0.415 rad. vesc_odom.yaml must say 0.5112 as well (command in the v32
+notes below); nothing new to run for v33.
+
+WHAT BEHAVES DIFFERENTLY (only with imu:=true):
+  fusion_helpers.py    With the IMU in use, stopped wheels no longer tell the filters "not
+                       turning". In v32 that claim was strong enough to cancel about a fifth
+                       of what the gyroscope measured whenever the car was turned with its
+                       wheels stopped (carried, turned by hand, sliding with locked wheels).
+  imu_reader.py        Refuses to start while another program is reading the IMU, with a
+                       clear message. Two readers at once gave both of them nonsense
+                       (2 Dec: tilt readings of hundreds of degrees with the launch running).
+
+NEW FOR COMPARING SETUPS (replays only; nothing on the car reads these):
+  replay_all.py        A recording that holds /imu/data gets the gyroscope set by itself:
+                         wheels_only, gyro, slam_wheels, slam_gyro, slam_gyro_tight,
+                         slam_gyro_loose, slam_ekf_gyro
+                       and only those runs are compared at the end.
+  replay.launch.py     slam_profile tight / loose: hold slam_toolbox's scan matching closer
+                       to, or less close to, the heading it is given. setup:=slam_ekf with
+                       imu:=true gives the SLAM + Kalman filter the gyroscope as well.
+                       The 'tuned' profile's comment said it trusted the given heading LESS.
+                       Reading the scan-matching formula again, I think it trusts it MORE.
+                       Not confirmed on the car, which is why tight and loose go both ways.
+
+NOT TESTED ON THE CAR: the gyroscope replays (replay.launch.py imu:=true). Tested here: which
+programs each combination starts and with which settings.
+
+---------------------------------------------------------------------------------------
+fusion v32 - 2026-12-02
+
+(v32 notes) v32 CHANGED CALIBRATED VALUES (you asked for the steering centre on 2 Dec,
+without the tape test). All of them are in config/fusion.yaml:
+                                      v31       v32
+  steering_centre_servo               0.5038    0.5112   <- MUST MATCH vesc_odom.yaml (see below)
+  wheel model, left turns             x1.13     x1.018
+  wheel model, right turns            x1.145    x1.070
+  wheel model, extra at tight turns   0         0.6      (full lock: left x1.13, right x1.19)
+  wheel model, steering pull          0         0        (unchanged: the pull is now removed at the servo)
+  wheel model, distance               x1.046    x1.046   (unchanged)
+  TX15 steering limit (max_steer)     0.42 rad  0.415 rad (24.0 -> 23.8 deg: the new centre leaves
+                                                          0.4154 rad of servo travel to the right)
+  Why 0.5112: the GPS fits put the pull at 0.39-0.41 deg to the left, which is 0.5110-0.5114.
+  Why the turn factors change with it: the old ones were high because they were making up
+  for the pull. They come from the same GPS fits (outdoor_calib2 + outdoor_dec02).
+  NOT confirmed on a drive with the new centre yet. With imu:=true the turn factors hardly
+  matter, because the gyroscope gives the turn rate.
+
+  THE MOTOR DRIVER'S OWN FILE IS NOT IN THIS PACKAGE. After deploying, run this once in the
+  container (launch stopped), or the car keeps the old centre while fusion expects the new:
+    for f in /home/projects/ros2_ws/src/ucsd_robocar_hub2/ucsd_robocar_actuator2_pkg/config/vesc_odom.yaml /home/projects/ros2_ws/install/ucsd_robocar_actuator2_pkg/share/ucsd_robocar_actuator2_pkg/config/vesc_odom.yaml; do cp -n "$f" "$f.before_centre_fix"; sed -i --follow-symlinks -E 's/(steering_angle_to_servo_offset: )[0-9.]+/\10.5112/' "$f"; grep -n steering_angle_to_servo_offset "$f"; done
+  To go back: copy each .before_centre_fix file over its vesc_odom.yaml and deploy v31.
+  Recordings made before this change (outdoor_dec02, outdoor_calib1/2, apartment_dec02) were
+  driven with the old centre: replaying them with wheel_model:=true no longer matches them.
+
+WHAT DID NOT CHANGE: camera, LiDAR, GPS and IMU mounts, speed limits, GPS settings, floor
+filter, and everything about the IMU from v31 (still off unless imu:=true).
+
+---------------------------------------------------------------------------------------
+fusion v31 - 2026-12-02
+
+(v31 notes) v31 CHANGED NO CALIBRATION VALUE, AND NOTHING BEHAVES DIFFERENTLY UNLESS YOU
+START IT WITH imu:=true.
+  config/fusion.yaml still carries v30's wheel values (left x1.13, right x1.145,
+  distance x1.046, pull 0, curve 0) and steering_centre_servo 0.5038.
+  IF YOU HAVE CHANGED THE STEERING CENTRE OR THE WHEEL VALUES ON THE CAR: deploying copies
+  this config/fusion.yaml over the car's, so set them again afterwards (the one-line
+  command from 2 Dec). vesc_odom.yaml is not part of this package and is never touched.
+
+NEW IN v31: the IMU (SparkFun LSM6DSO on the Pi's I2C pins, address 0x6b).
+  imu_reader.py        gyroscope + accelerometer -> /imu/data (about 104 a second) and
+                       /imu/temperature. The chip makes 208 readings a second into its own
+                       buffer; the reader zeroes the gyro whenever the car is still.
+                       python3 imu_reader.py --check   tests it without ROS.
+  bringup.launch.py    new switch imu (default false).
+  fusion.launch.py     with imu:=true both filters take the TURN RATE from the gyroscope.
+                       The wheels still give speed and distance. The wheels' turn rate is
+                       kept as a fallback, marked 10 times less certain than before
+                       (odom_yawrate_std_with_imu), so it only counts if the IMU stops.
+                       IMU position: 8.0 cm ahead of the rear axle, 4.4 cm left, 13.6 cm
+                       up, chip side up, x axis pointing backward (measured 2 Dec).
+  replay.launch.py     imu:=true replays a recording with the gyroscope (the recording
+                       must contain /imu/data). replay_all.py --gps adds that replay by
+                       itself when the recording has it.
+  Add /imu/data /imu/temperature to every recording from now on.
+
+WHAT WAS TESTED AND WHAT WAS NOT:
+  Tested here against a simulated chip and stand-in ROS: the chip settings, reading the
+  buffer, the zeroing rules (still / driving / being nudged), time stamps, bus errors and
+  reconnecting, and which programs each launch combination starts.
+  Tested on the car (2 Dec, with a simpler script): the wiring, the chip's answers, the
+  units (flat reads 1.03 g, a 90 deg turn by hand read 91 and 93 deg) and the direction.
+  NOT yet tested on the car: the chip's buffer (if it misbehaves the reader says so and
+  reads the chip directly), and the filters with the gyroscope. Run the --check first.
+
+---------------------------------------------------------------------------------------
+fusion v30 - 2026-12-02 (below: unchanged notes from v30)
+
+A CALIBRATION IS NOW APPLIED BY DEFAULT: THE WHEEL MODEL (you asked for this on 2 Dec).
+  Wheel odometry is corrected before anything uses it:
+      left turns x1.13     right turns x1.145     distance x1.046
+  (v26: left turns 1.10 -> 1.13, the only change since v25. Replaying the outdoor
+   drive, the wheels still needed x1.03 on left turns with 1.10, and x1.01 with 1.12.)
+  This affects everything that uses the wheels: indoor mapping, GPS fusion, Foxglove.
+  bringup.launch.py wheel_model:=false gives the raw wheels back.
+  Where the numbers come from (also in config/fusion.yaml):
+      distance  indoors against SLAM x1.047       | outdoors against GPS x1.046
+      turns     indoors against SLAM left x1.09-1.11, right x1.14-1.15
+                outdoors against GPS left x1.14 +/- 0.06, right not measured
+  Confirmed on a replay of the outdoor drive (2 Dec): with the model on, the wheels
+  need x1.000 on distance to agree with GPS (raw: x1.046). The wheels alone still
+  drift about 12 m over a 171 m drive (raw: 15 m): the model helps, a gyro is the fix.
+
+ALSO IN THIS VERSION (GPS fusion fix, from v24, after the first outdoor test):
+  config/fusion.yaml   ekf_global: both rejection thresholds removed;
+                       GPS accuracy gps_xy_std 1.0 m (the driver claimed ~0.1 m)
+  fusion_helpers.py    passes /fix on as /gps/fix_cov with that accuracy;
+                       no GPS heading while the wheels say the car is reversing
+  fusion.launch.py     navsat_transform reads /gps/fix_cov
+  Why: on 2 Dec the fused position sat 37 m from the GPS because the filter
+  rejected every real GPS position once it had drifted.
+
+WHAT DID NOT CHANGE:
+  Camera mount (0.320, 0.000, 0.263, 0.0, 0.176, -0.042), LiDAR mount, TX15 limits,
+  floor filter. The motor's own speed and steering calibration (vesc_odom.yaml) is
+  untouched: the wheel model only corrects what the odometry reports.
+
+NEW IN v30 (fit_wheels_gps.py only; this package still changes no calibration value):
+  - Cross-check: the chosen model is fitted on outdoor_calib2 alone and tested on
+    outdoor_dec02, which it never saw. New values are applied if they are no worse there
+    and drift at least a quarter less (or beat the car's values by 5% on unseen halves).
+  - Model C: like B, plus a fixed extra for tight turns (curve 0.6: +0.12 at full lock),
+    so gentle-turn factors from GPS and the indoor full-lock circle tests can both hold.
+  - --apply now writes five numbers (it adds wheel_model_yaw_rate_curve).
+
+NEW IN v29: fit_wheels_gps.py reworked as a stopgap until there is an IMU.
+  THIS PACKAGE CHANGES NO CALIBRATION VALUE. The tool can: with --apply it writes the four
+  wheel_model numbers into config/fusion.yaml on the car (a backup is kept as
+  fusion.yaml.before_wheelfit) and prints old -> new. It only does so when the fit is
+  believable next to the other measurements and beats the car's current values by 5% on
+  driving it was not fitted on.
+  What changed in the tool: uses outdoor_calib2 and outdoor_dec02 together; leaves out GPS
+  fixes where the position stood still while the wheels turned, and the worst tenth of each
+  stretch; fits with the distance factor free (A) and held at x1.046 (B).
+
+NEW IN v28 (no calibration value changed):
+  fit_wheels_gps.py    --gentle [deg]: fit only the stretches where the steering stayed
+                       under 4 deg (or the number given). It also warns when no model
+                       explains the drive, as on outdoor_calib1, where most of the driving
+                       was tight circles a once-a-second GPS cannot follow.
+  The wheel model on the car stays as in v26: left x1.13, right x1.145, distance x1.046.
+
+NEW IN v27 (no calibration value changed):
+  fit_wheels_gps.py    calibrates the wheel model against GPS over a whole drive
+                       (distance, left, right, steering pull, steering-angle curve)
+                       and checks each model on a half of the drive it was not fitted on
+  fusion_helpers.py    can apply a steering-angle curve term; it is 0.0, so nothing changes
+  config/fusion.yaml   new key wheel_model_yaw_rate_curve: 0.0
+
+TOOLS:
+  replay_all.py --gps   replays the outdoor recording with raw wheels and with the
+                        wheel model, then gps_report.py on each
+  gps_report.py         section 3 now shows what the wheels still need multiplying by
+                        to agree with GPS (x1.00 = they agree) and how far the wheels
+                        alone drift from GPS
+
+TESTED HERE: fit_wheels_gps.py (on simulated drives with known errors: it recovered
+them and picked the right model), the changed helper (against stand-ins), gps_report.py's analysis,
+replay_all.py --gps (with a stand-in for ros2 launch).
+RUN ON THE PI (replay of the outdoor recording): the GPS fusion fix and the wheel model.
+NOT YET DRIVEN: neither has been used live on the car.

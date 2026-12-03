@@ -6,6 +6,8 @@ Clear everything from within 50 cm of the car (hands too), then run:
     python3 self_hits.py
 It reads 30 scans and lists every direction that sees something closer than
 --near (default 0.30 m) in most of them. Those are parts of the car.
+Put the arcs it finds (plus a couple of degrees) in scan_filter.blocked_arcs_deg
+in config/fusion.yaml.
 """
 import argparse
 import math

@@ -1,0 +1,32 @@
+# OAK-D Lite settings for depthai_ros_driver (started by godspeed.launch.py camera:=true).
+# Kept light on purpose: the camera is on a USB 2 link and the Pi does the rest of the work.
+/oak:
+  ros__parameters:
+    camera:
+      i_pipeline_type: RGBD       # colour + depth
+      i_nn_type: none             # no neural network yet (added in the vision stage)
+      i_enable_imu: false         # the OAK-D Lite has no IMU
+      i_enable_ir: false          # ...and no infrared projector
+    rgb:
+      i_resolution: "1080P"
+      # ISP scale 2/5: 1920x1080 -> 768x432. Width and height must both divide
+      # by 16 for depth-to-colour alignment (640x360 would not).
+      i_isp_num: 2
+      i_isp_den: 5
+      i_fps: 10.0
+    left:
+      i_fps: 10.0
+    right:
+      i_fps: 10.0
+    stereo:
+      i_align_depth: true         # depth image lines up with the colour image
+      i_board_socket_id: 0        # ...of the centre (colour) camera
+      i_subpixel: true            # finer depth steps at range
+      i_lr_check: true            # removes mismatches at object edges
+      # Depth quality. Wrong depth is worse than missing depth for mapping, so
+      # these trade some coverage for points that can be trusted.
+      i_depth_preset: HIGH_ACCURACY    # stricter matching than the default
+      i_stereo_conf_threshold: 200     # 0-255; lower = stricter. Set explicitly as well as the preset
+      i_enable_speckle_filter: true    # removes small isolated blobs of wrong depth
+      i_enable_spatial_filter: true    # smooths flat surfaces and fills small holes
+      i_enable_temporal_filter: false  # off: it blends frames, which smears depth while driving

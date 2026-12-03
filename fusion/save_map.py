@@ -68,7 +68,7 @@ def main():
     node.destroy_node()
     rclpy.shutdown()
     if not got:
-        print('No map received. Is mapping.launch.py running and has the car moved?')
+        print('No map received. Is localizer2.launch.py running and has the car moved?')
         sys.exit(1)
 
     m = got[-1]

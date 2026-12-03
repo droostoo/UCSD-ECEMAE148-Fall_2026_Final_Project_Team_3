@@ -1,5 +1,5 @@
 # slam_toolbox settings for the team03 car: indoor / campus mapping with the LD06 LiDAR.
-# Started by mapping.launch.py. Distances in metres, angles in radians.
+# Started by localizer2.launch.py. Distances in metres, angles in radians.
 slam_toolbox:
   ros__parameters:
     # Plugin params

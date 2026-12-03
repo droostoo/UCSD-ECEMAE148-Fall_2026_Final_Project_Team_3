@@ -11,10 +11,20 @@ Everything else is kept, so close obstacles in front and to the sides still show
 Angles are ROS-standard and measured from the LiDAR: 0 = straight ahead,
 +90 = left, -90 = right, 180 = straight back.
 
-Run (normally from mapping.launch.py):
-    python3 scan_filter.py --ros-args -p blocked_arcs_deg:="[155.0, 205.0]"
+Optional floor filter (floor_filter:=true, off by default):
+The LiDAR sits a little nose-down, so ahead of the car its beam slowly drops and
+eventually hits the floor. A 2D mapper takes those floor hits for a wall that moves
+with the car. With the tilt known, each reading's height above the floor is
+    height = lidar_height - range * cos(angle) * sin(pitch)      (plus a roll term)
+and readings that could be the floor are removed. The tilt isn't exact (soft
+suspension), so "could be" means: anywhere in pitch +/- pitch_tolerance_deg the
+reading would be within floor_clearance of the floor. In practice this drops
+readings far AHEAD and keeps the sides and rear at full range.
+
+Run (normally from godspeed.launch.py, which reads config/fusion.yaml):
+    python3 scan_filter.py --ros-args -r __node:=scan_filter --params-file config/fusion.yaml
 blocked_arcs_deg is a flat list of start,end pairs in degrees, counter-clockwise:
-[155, 205] blocks 25 deg either side of straight back.
+[158, 191] blocks the camera post and GPS antenna behind the LiDAR.
 """
 import math
 
@@ -56,13 +66,49 @@ def filter_ranges(ranges, mask, min_range, max_range):
     return out
 
 
+def floor_limit(height, pitch_deg, tol_deg, clearance):
+    """Forward distance (m) beyond which a reading may be the floor, or inf."""
+    worst = math.radians(pitch_deg + tol_deg)
+    return (height - clearance) / math.sin(worst) if worst > 0 else math.inf
+
+
+def floor_mask(angle_min, angle_increment, ranges, height, pitch_deg, roll_deg,
+               tol_deg, clearance):
+    """True for each reading that could be a floor hit.
+
+    pitch_deg + = nose down, roll_deg + = right side lower (same as SENSOR_MOUNTS).
+    The lowest height the reading could have, over pitch +/- tol and roll +/- tol,
+    is compared with floor_clearance."""
+    pitches = (math.radians(pitch_deg - tol_deg), math.radians(pitch_deg + tol_deg))
+    rolls = (math.radians(roll_deg - tol_deg), math.radians(roll_deg + tol_deg)) \
+        if roll_deg else (0.0,)
+    out = []
+    for i, r in enumerate(ranges):
+        if not math.isfinite(r):
+            out.append(False)
+            continue
+        a = angle_min + i * angle_increment
+        c, s_ = math.cos(a), math.sin(a)
+        lowest = min(height + r * (-c * math.sin(p) + s_ * math.sin(q) * math.cos(p))
+                     for p in pitches for q in rolls)
+        out.append(lowest <= clearance)
+    return out
+
+
 class ScanFilter(Node):
     def __init__(self):
         super().__init__('scan_filter')
         p = self.declare_parameter
         self.min_range = float(p('min_range', 0.03).value)
         self.max_range = float(p('max_range', 12.0).value)
-        self.arcs = parse_arcs(p('blocked_arcs_deg', [155.0, 205.0]).value)
+        self.arcs = parse_arcs(p('blocked_arcs_deg', [158.0, 191.0]).value)
+        self.floor_filter = bool(p('floor_filter', False).value)
+        self.lidar_height = float(p('lidar_height', 0.145).value)
+        self.lidar_pitch = float(p('lidar_pitch_deg', 1.5).value)
+        self.lidar_roll = float(p('lidar_roll_deg', 0.0).value)
+        self.pitch_tol = float(p('pitch_tolerance_deg', 1.0).value)
+        self.floor_clearance = float(p('floor_clearance', 0.02).value)
+        self.floor_dropped = 0
         scan_in = p('scan_in', '/scan').value
         scan_out = p('scan_out', '/scan_filtered').value
         self.mask = None
@@ -74,20 +120,38 @@ class ScanFilter(Node):
         self.get_logger().info(
             f'{scan_in} -> {scan_out}: blocking {arcs} deg (0 = ahead, 180 = behind), '
             f'and anything under {self.min_range} m')
+        if self.floor_filter:
+            limit = floor_limit(self.lidar_height, self.lidar_pitch, self.pitch_tol,
+                                self.floor_clearance)
+            self.get_logger().info(
+                f'FLOOR FILTER ON: LiDAR {self.lidar_height * 100:.1f} cm high, '
+                f'{self.lidar_pitch:.1f} deg nose-down +/- {self.pitch_tol:.1f}: readings more '
+                f'than {limit:.2f} m AHEAD are dropped as possible floor; sides and rear kept')
+        else:
+            self.get_logger().info('Floor filter off (godspeed: floor_filter:=true to turn on)')
 
     def on_scan(self, msg: LaserScan):
         key = (msg.angle_min, msg.angle_increment, len(msg.ranges))
         if key != self.mask_key:                      # recompute only if the scan layout changes
             self.mask = blocked_mask(msg.angle_min, msg.angle_increment, len(msg.ranges), self.arcs)
             self.mask_key = key
-        msg.ranges = filter_ranges(msg.ranges, self.mask, self.min_range, self.max_range)
+        ranges = filter_ranges(msg.ranges, self.mask, self.min_range, self.max_range)
+        if self.floor_filter:
+            floor = floor_mask(msg.angle_min, msg.angle_increment, ranges, self.lidar_height,
+                               self.lidar_pitch, self.lidar_roll, self.pitch_tol,
+                               self.floor_clearance)
+            ranges = [math.inf if f else r for r, f in zip(ranges, floor)]
+            self.floor_dropped = sum(floor)
+        msg.ranges = ranges
         if msg.intensities and len(msg.intensities) == len(msg.ranges):
             msg.intensities = [0.0 if b else v for v, b in zip(msg.intensities, self.mask)]
         self.pub.publish(msg)
         self.count += 1
         if self.count == 1:
             self.get_logger().info(
-                f'First filtered scan published ({sum(self.mask)} of {len(self.mask)} beams blocked).')
+                f'First filtered scan published ({sum(self.mask)} of {len(self.mask)} beams blocked'
+                + (f', {self.floor_dropped} more dropped as possible floor' if self.floor_filter else '')
+                + ').')
 
 
 def main():
