@@ -2,9 +2,11 @@
 #
 #   /odom (VESC) --> fusion_helpers --> /odom/with_cov --+--> ekf_local  --> /odometry/local  (odom -> base_link TF)
 #                                                        |
+#   LSM6DSO      --> imu_reader     --> /imu/data -------+    (only with imu:=true: turn rate for both filters)
+#                                                        |
 #   /vel  (GPS)  --> fusion_helpers --> /gps/heading ----+--> ekf_global --> /odometry/global (map -> odom TF)
 #                                                        |
-#   /fix  (GPS)  --> navsat_transform --> /odometry/gps -+
+#   /fix  (GPS)  --> fusion_helpers --> /gps/fix_cov --> navsat_transform --> /odometry/gps -+
 #
 # Frames: map (east/north aligned, origin where GPS first locks), odom, base_link.
 # Headings follow ROS convention: 0 = east, 90 deg = north, counter-clockwise positive.
@@ -21,6 +23,9 @@ fusion_helpers:
     odom_vx_std: 0.10             # m/s       - raise if the EKF trusts the wheels too much
     odom_vy_std: 0.05             # m/s       - Ackermann car can't slide sideways
     odom_yawrate_std: 0.10        # rad/s     - yaw rate comes from the steering command
+    odom_yawrate_std_with_imu: 1.0  # rad/s   - used instead with imu:=true: the gyroscope gives the
+                                  #             turn rate, the wheels' only counts if the IMU stops
+    imu_timeout_s: 0.5            # s         - no /imu/data for this long: turn rate from the steering again
     odom_stopped_std: 0.01        # m/s, rad/s - uncertainty when the motor is stopped
     # Standstill correction. KEEP THESE TWO EQUAL to vesc_odom.yaml:
     speed_to_erpm_gain: 4179.23
@@ -28,11 +33,143 @@ fusion_helpers:
     stopped_erpm: 150.0           # motor slower than this counts as stopped (~0.04 m/s)
     # Wake-up: vesc_to_odom stays silent until it sees one steering command.
     auto_centre_steering: true
-    steering_centre_servo: 0.5038 # = steering_angle_to_servo_offset in vesc_odom.yaml
+    steering_centre_servo: 0.5112 # KEEP EQUAL to steering_angle_to_servo_offset in vesc_odom.yaml (was 0.5038 until v31)
     heading_min_speed: 1.0        # m/s       - below this GPS course is noise
     heading_max_yaw_rate: 0.15    # rad/s     - only trust course when roughly straight
     heading_std_deg_at_1ms: 5.0   # deg       - shrinks as 1/speed
     heading_min_std_deg: 2.0      # deg
+    # GPS position accuracy. The driver claims about 0.1 m, which made the filter
+    # treat every real GPS position as impossible (outdoor test, 2 Dec). 0 = keep the driver's value.
+    fix_in: /fix
+    fix_out: /gps/fix_cov
+    gps_xy_std: 1.0               # m
+    # Wheel model: ON by default since v25 (godspeed.launch.py wheel_model:=false turns it off).
+    #   corrected turn rate = (scale for that side + curve * tan(steering angle)^2) * wheel turn rate
+    #   corrected speed     = wheel_model_speed_scale * wheel speed
+    # v32 (2 Dec): THESE VALUES GO WITH THE NEW STEERING CENTRE 0.5112 in vesc_odom.yaml.
+    #   The car pulled 0.39-0.41 deg to the left (every GPS fit, and felt while driving).
+    #   v25-v31 made up for that with high turn factors (left 1.13, right 1.145). With the
+    #   pull removed at the servo, the same GPS fits give:
+    #     gentle turns  left x1.018-1.021, right x1.070-1.071   (outdoor_calib2 + outdoor_dec02)
+    #     full lock     about x1.12 more: 0.6 * tan(24 deg)^2    (indoor circle tests: 1.13-1.19 in all)
+    #     distance      x1.046 (indoors against SLAM x1.047, outdoors against GPS x1.046)
+    #   NOT yet confirmed on a drive made with the new centre. With imu:=true the turn
+    #   factors hardly matter (the gyroscope gives the turn rate); the distance factor does.
+    wheel_model_yaw_rate_scale_left: 1.018
+    wheel_model_yaw_rate_scale_right: 1.070
+    wheel_model_yaw_trim_per_m: 0.0   # steering pull: now removed at the servo, so 0 here
+    wheel_model_yaw_rate_curve: 0.6   # extra turn factor per tan(steering angle)^2
+    wheel_model_speed_scale: 1.046
+
+startup_guard:
+  ros__parameters:
+    # The countdown after launching (godspeed.launch.py; countdown:=false leaves it out).
+    # Which parts it waits for is set by the launch from what it started.
+    countdown_s: 15.0             # s   - the number the countdown starts from
+    min_s: 5.0                    # s   - never READY sooner, even if everything is up
+    max_s: 60.0                   # s   - READY at the latest, saying what never started
+    # (15 s is a first guess. The READY line says how long each part took: set countdown_s
+    #  a little above the slowest once you have seen a few starts.)
+
+imu_reader:
+  ros__parameters:
+    # SparkFun LSM6DSO on the Pi's I2C pins. Started by godspeed.launch.py imu:=true.
+    # Check first with:  python3 imu_reader.py --check     (stop the launch before running it)
+    bus: /dev/i2c-1
+    address: 107                  # = 0x6b, the board's default
+    odr_hz: 208                   # readings the chip makes each second (104, 208 or 416)
+    gyro_fs_dps: 2000             # deg/s before the gyro clips. A spin can pass 1000
+    accel_fs_g: 8                 # g before the accelerometer clips
+    use_fifo: true                # collect from the chip's buffer; false = read it directly
+    average_n: 2                  # readings averaged per message: 208 / 2 = 104 messages a second
+    topic: /imu/data
+    temperature_topic: /imu/temperature
+    frame_id: imu_link            # position on the car: SENSOR_MOUNTS['imu'] in fusion.launch.py
+    gyro_std_dps: 0.3             # deg/s     - uncertainty told to the filters (sensor noise + vibration)
+    unzeroed_gyro_std_dps: 1.5    # deg/s     - the same before the first zero (datasheet: up to 1 off)
+    accel_std: 0.5                # m/s^2
+    # Gyro zero: measured whenever the car is still.
+    odom_in: /odom
+    still_time: 2.0               # s the car must be still
+    still_gyro_std_dps: 0.2       # deg/s     - quieter than this counts as still (at rest: about 0.05)
+    still_accel_std: 0.25         # m/s^2
+    max_zero_dps: 3.0             # deg/s     - a steady reading above this is turning, not a zero
+    # Wheels stopped? KEEP THESE EQUAL to fusion_helpers above (and vesc_odom.yaml):
+    speed_to_erpm_gain: 4179.23
+    speed_to_erpm_offset: 256.33
+    stopped_erpm: 150.0
+
+scan_filter:
+  ros__parameters:
+    # LiDAR directions that see the car itself, as start,end pairs in degrees
+    # (counter-clockwise, 0 = ahead, +90 = left, 180 = behind).
+    # Measured 2026-12-01 with self_hits.py: camera post 171-189,
+    # GPS antenna 160-166, plus 2 deg margin. Re-run self_hits.py if anything moves.
+    blocked_arcs_deg: [158.0, 191.0]
+    min_range: 0.03               # m, the LD06's own limit
+    max_range: 12.0               # m
+    # Floor filter - only used with godspeed.launch.py floor_filter:=true.
+    # Drops readings that could be the tilted beam hitting the floor (see scan_filter.py).
+    lidar_height: 0.145           # m, laser line above the floor (same as SENSOR_MOUNTS)
+    lidar_pitch_deg: 1.5          # deg nose-down. Phone on the LiDAR, 2026-12-01: 1 to 2 deg
+    lidar_roll_deg: 0.0           # deg, + = right side lower. Phone read no roll
+    pitch_tolerance_deg: 1.0      # deg either way: measurement error + soft suspension
+    floor_clearance: 0.02         # m, anything this close to floor level counts as floor
+
+rc_teleop:
+  ros__parameters:
+    # TX15 -> Arduino (/dev/input/js0) -> /teleop. Started by godspeed.launch.py teleop:=true.
+    # Check signs first with:  python3 rc_teleop.py --check
+    device: /dev/input/js0
+    steer_axis: 0
+    throttle_axis: 3
+    kill_button: 11               # on = killed (SA in KILL or middle, or radio link lost)
+    steer_sign: -1.0              # write as 1.0 / -1.0 (with the decimal point)
+    throttle_sign: -1.0
+    deadband: 0.05                # fraction of full stick treated as centred
+    max_speed: 4.11               # m/s forward at full stick = 75% of speed_max (23250 ERPM)
+    max_reverse: 4.11             # m/s backward at full stick
+    max_steer: 0.415              # rad = 23.8 deg, just inside servo_min/max 0.05-0.95 with centre 0.5112 (right limit 0.4154)
+    stop_speed: -0.0613           # m/s that the class conversion turns into 0 ERPM
+    rearm_hold_s: 0.5             # throttle centred this long before the sticks work
+    rate_hz: 20.0                 # re-send rate when nothing changes (mux drops /teleop after 0.2 s)
+    max_rate_hz: 100.0            # most commands per second while the sticks move
+    topic: /teleop
+
+depth_cloud:
+  ros__parameters:
+    depth_topic: /oak/stereo/image_raw
+    info_topic: /oak/stereo/camera_info
+    cloud_topic: /oak/points_view
+    decimation: 4                 # keep every 4th pixel each way (1/16 of the points)
+    max_rate_hz: 5.0              # clouds per second
+    min_range: 0.35               # m, stereo can't see closer
+    max_range: 6.0                # m, depth is too noisy beyond this
+
+obstacle_grid:
+  ros__parameters:
+    # Camera depth -> /camera/obstacle_grid. Started by godspeed.launch.py camera:=true camera_grid:=true.
+    depth_topic: /oak/stereo/image_raw
+    info_topic: /oak/stereo/camera_info
+    grid_topic: /camera/obstacle_grid
+    points_topic: /camera/obstacle_points
+    grid_frame: map               # needs localizer2:=true (or the outdoor filter); otherwise ...
+    fallback_frame: odom          # ... the grid is kept here, which drifts slowly
+    decimation: 4                 # every 4th pixel each way
+    max_rate_hz: 5.0              # depth frames used per second at most
+    size_m: 100.0                 # the grid covers this many metres each way, centred where the car started
+    cell: 0.10                    # m
+    min_range: 0.35               # m   - stereo cannot see closer
+    max_range: 4.0                # m   - beyond this the depth is too noisy and flickers (depth check, 2 Dec)
+    ground_tol: 0.05              # m   - within this of the ground counts as ground, plus ...
+    ground_slope: 0.03            # ... this much per metre of distance (1.7 deg of tilt error)
+    max_height: 0.60              # m   - higher than this is ignored
+    drop_depth: 0.15              # m   - further below the ground than this is ignored
+    min_points: 3                 # points in a cell before one frame counts as a vote
+    hit: 0.7                      # vote for an obstacle
+    miss: 0.35                    # vote against (ground seen there, or seen past it)
+    occupied_at: 1.5              # votes needed: 3 frames in a row
+    # (all first estimates: tried on simulated scenes, not yet on the car)
 
 ekf_local:
   ros__parameters:
@@ -84,7 +221,8 @@ ekf_global:
                    false, false, false]
     odom1_differential: false
     odom1_queue_size: 5
-    odom1_pose_rejection_threshold: 5.0   # drop GPS jumps (Mahalanobis distance)
+    # No rejection threshold on GPS. With one (5.0) the filter threw away every GPS
+    # position once it had drifted, and ended up 37 m from the GPS (outdoor test, 2 Dec).
 
     # absolute heading from GPS course (only while moving straight)
     imu0: /gps/heading
@@ -96,7 +234,8 @@ ekf_global:
     imu0_differential: false
     imu0_relative: false
     imu0_queue_size: 5
-    imu0_pose_rejection_threshold: 3.0    # drop a heading that disagrees wildly
+    # No rejection threshold on the heading either: the first one may be far from the
+    # filter's starting guess (it starts out assuming the car faces east).
     imu0_remove_gravitational_acceleration: false
 
 navsat_transform:

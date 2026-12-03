@@ -21,7 +21,13 @@ fusion_helpers.py - two small jobs robot_localization can't do by itself.
    creeps backwards. When the motor is stopped this reports exactly zero speed
    and zero turn rate, with a tight uncertainty so the filter holds still.
 
-4. Wake-up for /odom
+4. IMU fallback (with imu:=true)
+   While the gyroscope is sending (/imu/data), the wheels' turn rate is passed on as very
+   uncertain, so the filters take turning from the gyroscope. If /imu/data stops for
+   imu_timeout_s (unplugged, reader stopped), the wheels' turn rate gets its normal
+   uncertainty back, so the filters turn with the steering again instead of hardly at all.
+
+5. Wake-up for /odom
    vesc_to_odom publishes nothing until it has seen one steering command.
    Until /odom arrives, this sends the steering-centre position once a second.
    It moves only the steering servo, never the motor.
@@ -30,12 +36,13 @@ Run (normally from fusion.launch.py):
     python3 fusion_helpers.py --ros-args -r __node:=fusion_helpers
 """
 import math
+import time
 
 import rclpy
 from rclpy.node import Node
 from nav_msgs.msg import Odometry
 from geometry_msgs.msg import TwistStamped
-from sensor_msgs.msg import Imu
+from sensor_msgs.msg import Imu, NavSatFix
 from std_msgs.msg import Float64
 
 BIG = 1e6  # "don't use this value" variance
@@ -73,6 +80,40 @@ def motor_is_stopped(vx: float, gain: float, offset: float, stopped_erpm: float)
     return abs(vx * gain + offset) < stopped_erpm
 
 
+def driving_forward(wheel_vx: float, min_speed: float) -> bool:
+    """The wheels agree the car is going forwards (at least half the GPS speed gate)."""
+    return wheel_vx >= 0.5 * min_speed
+
+
+def fix_with_accuracy(covariance, xy_std: float):
+    """NavSatFix position covariance with the horizontal accuracy set to xy_std metres.
+
+    Returns (covariance list, covariance type). xy_std <= 0 keeps what the driver sent."""
+    if xy_std <= 0:
+        return list(covariance), None
+    c = list(covariance)
+    c[0] = c[4] = xy_std ** 2
+    c[1] = c[3] = 0.0
+    c[8] = max(c[8], (3.0 * xy_std) ** 2)
+    return c, 2          # COVARIANCE_TYPE_DIAGONAL_KNOWN
+
+
+WHEELBASE = 0.317     # m, as in vesc_odom.yaml
+
+
+def correct_wheels(vx, yaw_rate, scale_left, scale_right, yaw_trim_per_m, speed_scale, curve=0.0):
+    """Wheel speed and turn rate -> corrected (speed, turn rate).
+
+    The steering under-counts turns by a different amount on each side. Which side
+    the wheels are steered to is the sign of yaw_rate * vx (reversing with the wheels
+    to the left turns the car the other way round). `curve` lets the factor grow with
+    steering angle: factor = side factor + curve * tan(steering angle)^2."""
+    scale = scale_left if yaw_rate * vx > 0 else scale_right
+    if curve and abs(vx) > 0.05:
+        scale += curve * (WHEELBASE * yaw_rate / vx) ** 2
+    return speed_scale * vx, scale * yaw_rate + yaw_trim_per_m * vx
+
+
 # ---------- ROS node ----------
 
 class FusionHelpers(Node):
@@ -89,6 +130,13 @@ class FusionHelpers(Node):
         self.vx_std = p('odom_vx_std', 0.10).value          # m/s
         self.vy_std = p('odom_vy_std', 0.05).value          # m/s (car can't slide sideways)
         self.yawrate_std = p('odom_yawrate_std', 0.10).value  # rad/s
+        # With the IMU in use the gyroscope gives the turn rate; the wheels' turn rate is
+        # passed on as very uncertain, so it only counts if the IMU stops.
+        self.use_imu = bool(p('use_imu', False).value)
+        self.yawrate_std_with_imu = p('odom_yawrate_std_with_imu', 1.0).value  # rad/s
+        self.imu_timeout = float(p('imu_timeout_s', 0.5).value)               # s
+        self.last_imu = None          # time.monotonic() of the last /imu/data message
+        self.imu_alive_said = None
         self.stopped_std = p('odom_stopped_std', 0.01).value  # m/s and rad/s when stopped
         # standstill correction (same numbers as vesc_odom.yaml)
         self.erpm_gain = p('speed_to_erpm_gain', 4179.23).value
@@ -96,7 +144,7 @@ class FusionHelpers(Node):
         self.stopped_erpm = p('stopped_erpm', 150.0).value
         # wake-up for /odom
         self.auto_centre = p('auto_centre_steering', True).value
-        self.servo_centre = p('steering_centre_servo', 0.5038).value
+        self.servo_centre = p('steering_centre_servo', 0.5112).value
         self.servo_topic = p('servo_topic', '/commands/servo/position').value
         # GPS-heading gating and uncertainty
         self.min_speed = p('heading_min_speed', 1.0).value          # m/s
@@ -104,7 +152,36 @@ class FusionHelpers(Node):
         self.std_at_1ms = math.radians(p('heading_std_deg_at_1ms', 5.0).value)
         self.min_std = math.radians(p('heading_min_std_deg', 2.0).value)
 
+        # Wheel model correction (from fit_wheels.py). 1.0 / 0.0 / 1.0 = unchanged.
+        #   turn rate = yaw_rate_scale * wheel turn rate + yaw_trim_per_m * wheel speed
+        #   speed     = speed_scale * wheel speed
+        self.yaw_rate_scale = float(p('yaw_rate_scale', 1.0).value)
+        self.yaw_trim_per_m = float(p('yaw_trim_per_m', 0.0).value)
+        self.speed_scale = float(p('speed_scale', 1.0).value)
+        # The measured wheel model (wheel_model_* in config/fusion.yaml) is used unless
+        # use_wheel_model is false (godspeed: wheel_model:=false) or explicit values
+        # were given above (replays do that).
+        self.use_wheel_model = bool(p('use_wheel_model', True).value)
+        measured = (float(p('wheel_model_yaw_rate_scale_left', 1.018).value),
+                    float(p('wheel_model_yaw_rate_scale_right', 1.070).value),
+                    float(p('wheel_model_yaw_trim_per_m', 0.0).value),
+                    float(p('wheel_model_speed_scale', 1.046).value))
+        curve = float(p('wheel_model_yaw_rate_curve', 0.6).value)
+        self.curve = 0.0
+        explicit = (self.yaw_rate_scale, self.yaw_trim_per_m, self.speed_scale) != (1.0, 0.0, 1.0)
+        self.scale_left = self.scale_right = self.yaw_rate_scale
+        if self.use_wheel_model and not explicit:
+            self.scale_left, self.scale_right, self.yaw_trim_per_m, self.speed_scale = measured
+            self.curve = curve
+        self.wheel_model_on = (self.scale_left, self.scale_right, self.yaw_trim_per_m,
+                               self.speed_scale, self.curve) != (1.0, 1.0, 0.0, 1.0, 0.0)
         self.last_yaw_rate = 0.0
+        self.last_vx = 0.0
+        # GPS position: pass /fix on with a realistic accuracy (the driver claims ~0.1 m)
+        self.fix_in = p('fix_in', '/fix').value
+        self.fix_out = p('fix_out', '/gps/fix_cov').value
+        self.gps_xy_std = float(p('gps_xy_std', 1.0).value)       # m; 0 = keep the driver's value
+        self.fixes_sent = 0
         self.headings_sent = 0
         self.odom_seen = False
         self.centre_sent = 0
@@ -113,12 +190,49 @@ class FusionHelpers(Node):
         self.heading_pub = self.create_publisher(Imu, self.heading_out, 10)
         self.create_subscription(Odometry, self.odom_in, self.on_odom, 20)
         self.create_subscription(TwistStamped, self.vel_in, self.on_vel, 10)
+        self.fix_pub = self.create_publisher(NavSatFix, self.fix_out, 10)
+        self.create_subscription(NavSatFix, self.fix_in, self.on_fix, 10)
         self.servo_pub = self.create_publisher(Float64, self.servo_topic, 1)
         self.create_timer(1.0, self.wake_odom)
+        if self.use_imu:
+            self.create_subscription(Imu, p('imu_in', '/imu/data').value, self.on_imu, 20)
+            self.create_timer(0.5, self.report_imu)
         self.get_logger().info(
             f'odom {self.odom_in} -> {self.odom_out}; '
             f'GPS course {self.vel_in} -> {self.heading_out} '
             f'(when speed >= {self.min_speed} m/s and |yaw rate| <= {self.max_yaw_rate} rad/s)')
+        if self.use_imu:
+            self.get_logger().info(
+                f'IMU in use: turn rate comes from the gyroscope while it sends. The wheels\' turn rate is '
+                f'passed on with an uncertainty of {self.yawrate_std_with_imu} rad/s then, and gets its '
+                f'normal {self.yawrate_std} rad/s back if /imu/data stops for {self.imu_timeout} s.')
+        if self.wheel_model_on:
+            self.get_logger().info(
+                f'Wheel model: left turns x{self.scale_left:.3f}, right turns x{self.scale_right:.3f}, '
+                f'trim {self.yaw_trim_per_m:+.4f} rad/m, curve {self.curve:+.3f}, distance x{self.speed_scale:.3f}')
+        else:
+            self.get_logger().warn('Wheel model OFF: raw wheel odometry (wheel_model:=false).')
+
+    def on_imu(self, msg):
+        self.last_imu = time.monotonic()
+
+    def imu_alive(self):
+        return (self.use_imu and self.last_imu is not None
+                and time.monotonic() - self.last_imu < self.imu_timeout)
+
+    def report_imu(self):
+        alive = self.imu_alive()
+        if alive == self.imu_alive_said:
+            return
+        if alive:
+            self.get_logger().info('Gyroscope sending: turn rate from the gyroscope.')
+        elif self.imu_alive_said is None:
+            pass                                  # not started yet: nothing to report
+        else:
+            self.get_logger().warn(f'No gyroscope data for {self.imu_timeout} s: turn rate from the '
+                                   'steering again until it comes back.')
+        if alive or self.imu_alive_said is not None:
+            self.imu_alive_said = alive
 
     def wake_odom(self):
         """Until /odom shows up, nudge vesc_to_odom with a steering-centre command."""
@@ -148,7 +262,13 @@ class FusionHelpers(Node):
         if stopped:
             out.twist.twist.linear.x = 0.0
             out.twist.twist.angular.z = 0.0
+        if self.wheel_model_on and not stopped:
+            out.twist.twist.linear.x, out.twist.twist.angular.z = correct_wheels(
+                out.twist.twist.linear.x, out.twist.twist.angular.z,
+                self.scale_left, self.scale_right, self.yaw_trim_per_m, self.speed_scale,
+                self.curve)
         self.last_yaw_rate = out.twist.twist.angular.z
+        self.last_vx = out.twist.twist.linear.x
         pc = [0.0] * 36
         for i in range(6):
             pc[i * 7] = BIG          # pose isn't fused; only velocities are
@@ -158,10 +278,30 @@ class FusionHelpers(Node):
         tc[14] = BIG
         tc[21] = BIG
         tc[28] = BIG
-        tc[35] = (self.stopped_std if stopped else self.yawrate_std) ** 2
+        # While the gyroscope sends, the wheels never pin the turn rate, not even when
+        # stopped: the car can still be turned (carried, sliding with locked wheels) and
+        # the gyroscope sees that. Without it, stopped wheels mean no turning, as before.
+        if self.imu_alive():
+            tc[35] = self.yawrate_std_with_imu ** 2
+        else:
+            tc[35] = (self.stopped_std if stopped else self.yawrate_std) ** 2
         out.pose.covariance = pc
         out.twist.covariance = tc
         self.odom_pub.publish(out)
+
+    def on_fix(self, msg: NavSatFix):
+        if msg.status.status < 0:
+            return                                   # no fix: don't pass it on
+        cov, kind = fix_with_accuracy(msg.position_covariance, self.gps_xy_std)
+        msg.position_covariance = cov
+        if kind is not None:
+            msg.position_covariance_type = kind
+        self.fix_pub.publish(msg)
+        self.fixes_sent += 1
+        if self.fixes_sent == 1:
+            self.get_logger().info(
+                f'First GPS fix passed on to {self.fix_out} '
+                f'(accuracy set to {self.gps_xy_std} m).')
 
     def on_vel(self, msg: TwistStamped):
         ve, vn = msg.twist.linear.x, msg.twist.linear.y   # nmea driver: x = east, y = north
@@ -169,6 +309,8 @@ class FusionHelpers(Node):
         if not heading_is_trustworthy(speed, self.last_yaw_rate,
                                       self.min_speed, self.max_yaw_rate):
             return
+        if not driving_forward(self.last_vx, self.min_speed):
+            return        # reversing: the direction of travel is the opposite of the heading
         yaw = course_to_yaw(ve, vn)
         std = heading_std(speed, self.std_at_1ms, self.min_std)
 

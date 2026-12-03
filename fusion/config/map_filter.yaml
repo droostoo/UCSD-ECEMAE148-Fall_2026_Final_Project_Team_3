@@ -1,0 +1,99 @@
+# The map filter ("filter 2"): one Kalman filter for the car's position on the map.
+# Started by localizer2.launch.py (godspeed.launch.py localizer2:=true) and by replay.launch.py setup:=slam_ekf.
+#
+#   wheels   /odom/with_cov ------------------------------+
+#   gyro     /imu/data  (added by the launch file, imu:=true) --+
+#   SLAM     /pose --> slam_pose_relay --> /slam/pose ----+--> ekf_map --> /odometry/map  (map -> odom TF)
+#   GPS      /fix  --> gps_to_map --> /gps/map_pose ------+
+#            /gps/heading --> gps_to_map --> /gps/map_heading
+#
+# GPS joins by itself when its fix is good and it has been lined up with the map
+# (gps_to_map.py explains the states). Without GPS the filter runs on SLAM + wheels + gyro.
+# The wheels and gyro go in directly, the same readings the local filter uses. Feeding the
+# local filter's OUTPUT in instead would count the same readings twice and add delay.
+
+slam_pose_relay:
+  ros__parameters:
+    pose_in: /pose
+    pose_out: /slam/pose
+    xy_std: 0.05                  # m   - how far off a slam_toolbox position is assumed to be
+    yaw_std_deg: 2.0              # deg - same for its heading
+    # When the LiDAR sees too little for SLAM to hold on to (open ground):
+    scan_in: /scan_filtered
+    min_points: 60                # readings in the scan (indoors: 300 or more)
+    min_sectors: 4                # of the twelve 30-degree directions with at least 3 readings
+    max_range: 12.0               # m
+    open_xy_std: 3.0              # m   - SLAM position then hardly counts ...
+    open_yaw_std_deg: 30.0        # deg - ... and neither does its heading
+    # (min_points, min_sectors and the open_ values are first estimates, not yet tried outdoors)
+
+gps_to_map:
+  ros__parameters:
+    fix_in: /fix
+    local_in: /odometry/local
+    map_in: /odometry/map
+    heading_in: /gps/heading
+    pose_out: /gps/map_pose
+    heading_out: /gps/map_heading
+    status_out: /gps/map_status
+    gps_xy_std: 1.0               # m   - same value the outdoor filter uses (config/fusion.yaml)
+    antenna_x: 0.186              # m   - GPS antenna ahead of the rear axle (SENSOR_MOUNTS['gps'])
+    antenna_y: 0.050              # m   - and to the left
+    gps_delay_s: 0.3              # s   - age of a fix when it arrives (measured 0.15-0.4 s on 2 Dec)
+    step_tolerance: 1.0           # m   - GPS steps may differ from the car's own motion by this (median of 8)
+    align_min_pairs: 12           # fixes, at least 0.5 m apart, before lining up is tried
+    align_use_std_deg: 3.0        # deg - GPS is used once the turn between map and east/north is known this well
+    align_freeze_std_deg: 1.0     # deg - and the line-up stops changing once it is known this well
+    align_max_miss: 2.0           # m   - typical miss allowed between GPS and map when lined up
+
+ekf_map:
+  ros__parameters:
+    frequency: 30.0
+    sensor_timeout: 0.2
+    two_d_mode: true
+    publish_tf: true              # map -> odom (slam_toolbox's own is switched off while this filter runs)
+    map_frame: map
+    odom_frame: odom
+    base_link_frame: base_link
+    world_frame: map
+
+    # wheel speeds: forward speed, sideways speed (always ~0), turn rate
+    odom0: /odom/with_cov
+    odom0_config: [false, false, false,
+                   false, false, false,
+                   true,  true,  false,
+                   false, false, true,
+                   false, false, false]
+    odom0_queue_size: 20
+
+    # slam_toolbox's position on the map: x, y, heading
+    pose0: /slam/pose
+    pose0_config: [true,  true,  false,
+                   false, false, true,
+                   false, false, false,
+                   false, false, false,
+                   false, false, false]
+    pose0_queue_size: 5
+
+    # GPS position on the map: x, y. Only arrives while gps_to_map says IN USE.
+    # No rejection threshold: a threshold is what made the filter ignore GPS on 2 Dec.
+    pose1: /gps/map_pose
+    pose1_config: [true,  true,  false,
+                   false, false, false,
+                   false, false, false,
+                   false, false, false,
+                   false, false, false]
+    pose1_queue_size: 5
+
+    # GPS course as a heading on the map (driving forward, fast enough, roughly straight)
+    imu0: /gps/map_heading
+    imu0_config: [false, false, false,
+                  false, false, true,
+                  false, false, false,
+                  false, false, false,
+                  false, false, false]
+    imu0_differential: false
+    imu0_relative: false
+    imu0_queue_size: 5
+    imu0_remove_gravitational_acceleration: false
+    # (the gyroscope's turn rate is added as imu1 by the launch file when imu:=true)

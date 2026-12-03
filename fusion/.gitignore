@@ -2,3 +2,9 @@ __pycache__/
 *.pyc
 map*.png
 map*_info.txt
+
+core
+
+core.*
+
+*.before_*
