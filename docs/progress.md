@@ -109,3 +109,23 @@
 - Test Test Test
 
 ![](imgs/12-1_Gantt_chart.png)
+
+## Dec 3, 2026
+
+- Installed Nav2 planning and costmap packages into our Docker environment
+- Resolved a dependency compatibility issue with the Nav2 lifecycle manager
+- Implemented the Smac Hybrid A* path planner
+    - Forward-only Dubins motion model
+    - Minimum turning radius of 2.3 meters
+    - Disabled path planning through unknown space
+- Implemented live LiDAR-based obstacle detection and costmap inflation
+- Configured the physical robot footprint for collision checking
+    - Measured length of 49.53 cm and width of 26.67 cm
+    - Added 2 cm of collision padding
+- Integrated Nav2 with the Godspeed localization and sensor fusion architecture
+- Successfully integrated SLAM occupancy data into the Nav2 global costmap
+- Conducted multiple manual driving laps around the courtyard while simultaneously generating SLAM and navigation costmaps
+- Verified automatic global costmap resizing as the mapped environment expanded
+- Successfully serialized the courtyard SLAM pose graph
+    - Saved both the pose graph and associated scan data
+    - Uploaded the saved map to GitHub for future navigation testing

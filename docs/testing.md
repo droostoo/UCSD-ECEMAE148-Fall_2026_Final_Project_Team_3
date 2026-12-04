@@ -34,3 +34,64 @@ The initial test produced distance measurements ranging from 9.47 to 10.46 meter
 
 During GPS interruption testing, the Emergency Manager continued publishing status messages while reporting unavailable current coordinates and remaining distance. Distance reporting automatically resumed following GPS recovery.
 
+
+## SLAM and Nav2 Courtyard Testing
+
+### Objective
+
+Verify that the vehicle can simultaneously perform SLAM mapping, localization, and navigation costmap generation while manually driving through an outdoor environment.
+
+### Testing Procedure
+
+1. Launched the Godspeed sensor fusion and localization system.
+2. Enabled LiDAR, IMU, wheel odometry, SLAM, and manual remote control.
+3. Launched the Nav2 planner and global costmap.
+4. Manually drove multiple laps around the courtyard.
+5. Monitored SLAM and Nav2 costmap generation using Foxglove.
+6. Compared the final SLAM map and global costmap dimensions.
+7. Serialized and saved the SLAM pose graph.
+
+### SLAM Map
+
+![Courtyard SLAM Map](images/courtyard_slam.png)
+
+The SLAM map represents the environment accumulated throughout the manual driving session.
+
+### Nav2 Global Costmap
+
+![Courtyard Nav2 Costmap](images/courtyard_costmap.png)
+
+The Nav2 global costmap incorporates the SLAM occupancy grid, live LiDAR obstacles, and inflated traversal costs around obstacles.
+
+### Results
+
+| Metric | Initial Map | Final Map |
+|---|---:|---:|
+| Width | 223 cells | 1021 cells |
+| Height | 301 cells | 948 cells |
+| Resolution | 5 cm | 5 cm |
+| Total cells | 67,123 | 967,908 |
+| Physical width | 11.15 m | 51.05 m |
+| Physical height | 15.05 m | 47.40 m |
+| Map bounding area | 167.81 m² | 2419.77 m² |
+
+The map bounding area increased by approximately 14.4 times during testing, including both explored and unexplored regions.
+
+### Test Verification
+
+| Test | Result |
+|---|---|
+| Simultaneous SLAM and Nav2 operation | Passed |
+| Automatic costmap resizing | Passed |
+| SLAM and costmap coordinate alignment | Passed |
+| Live obstacle detection | Passed |
+| Obstacle inflation | Passed |
+| Robot footprint visualization | Passed |
+| SLAM pose graph serialization | Passed |
+| Saved map restoration | Pending |
+| Hybrid A* path generation | Pending |
+| Autonomous path following | Pending |
+
+### Future Improvements
+
+Further testing will focus on restoring saved maps, reducing false obstacle detections, generating collision-free Hybrid A* paths, and integrating autonomous vehicle control.
