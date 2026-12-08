@@ -175,6 +175,24 @@ oak_terrain:
     frame_id: oak_rgb_camera_optical_frame
     status_log_s: 60.0            # s between rate lines in the launch terminal (always on /oak/status)
 
+terrain_map:
+  ros__parameters:
+    # Terrain classes painted onto the map (terrain_map.py; with camera:=true terrain:=true).
+    map_frame: map                # needs localizer2:=true; otherwise ...
+    fallback_frame: odom          # ... kept here, which drifts slowly
+    size_m: 100.0                 # the layer covers this many metres each way, centred where the car started
+    cell: 0.10                    # m
+    min_range: 0.45               # m   - nearest ground the camera sees
+    max_range: 3.5                # m   - beyond this a low camera places ground too roughly (1 deg of dip = 0.6 m at 3 m)
+    pixel_step: 4                 # every 4th pixel each way
+    min_votes: 2                  # pictures that must agree before a cell shows
+    draw_height: 0.03             # m above the floor the coloured points are drawn at, so they sit on top of the map
+    # Cost of each class in /terrain/grid (0 free ... 100 blocked). First guesses.
+    cost_road: 0
+    cost_sidewalk: 0
+    cost_terrain: 60              # grass, dirt
+    cost_vegetation: 100          # bushes, hedges
+
 depth_cloud:
   ros__parameters:
     depth_topic: /oak/stereo/image_raw

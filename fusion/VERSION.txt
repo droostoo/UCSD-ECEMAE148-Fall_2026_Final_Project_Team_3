@@ -1,3 +1,38 @@
+fusion v41 - 2026-12-07
+
+NO CALIBRATED VALUE CHANGED. With terrain:=false (the default) everything starts as in v38.
+
+FIRST LAUNCH WITH terrain:=true (7 Dec, outdoors at night): READY in 10.4 s, depth 10 pictures a
+second with a reading on 52% of pixels, terrain network 4.5 a second, overlay in Foxglove showed
+pavement, grass and bushes as different classes.
+
+NEW (you asked on 7 Dec: colour the map; save a map a teammate can test route planning on):
+  terrain_map.py    Starts with camera:=true terrain:=true (terrain_map:=false leaves it out).
+                    Paints the network's ground classes onto the map:
+                      /terrain/map_points   coloured points, one per 10 cm cell (Foxglove 3D panel,
+                                            colour mode RGB): road, sidewalk, terrain, vegetation
+                      /terrain/grid         the same as a cost layer: road/sidewalk 0, terrain 60,
+                                            vegetation 100, not seen -1 (first guesses, in fusion.yaml)
+                    Each pixel is placed where its line of sight meets the ground, from the
+                    calibrated camera mount. Only ground is painted, only out to 3.5 m, never
+                    behind a wall, bush or person, and a cell needs 2 pictures to show.
+  map_save.py <name>   With the launch running: saves the LiDAR map (standard ROS map: lidar.pgm +
+                    lidar.yaml), the terrain layer, a combined cost and a picture to
+                    /home/projects/maps/<name>/.
+  map_play.py <name>   With the car NOT running: puts a saved map back on /map and /terrain/grid,
+                    with a pretend car standing at a chosen spot, so a route planner can be tried
+                    on the real map from a desk. Refuses to start if the car's launch is running.
+
+TESTED ONLY ON MADE-UP DATA:
+  * terrain_map.py: label pictures rendered from a made-up scene were painted back onto the right
+    cells (0 wrong away from boundaries); nothing painted behind a bush, a wall or a person.
+  * Known weakness: the ground is taken as flat and the car as level. If the nose dips 1 degree,
+    ground 2.5 m away is drawn about 0.3 m off. Slopes and braking are not corrected yet
+    (/car/pitch_deg exists since v38 but is not used here).
+  * map_save.py's files were checked on a made-up map. map_play.py has not been run at all.
+  * The depth layer (obstacles, drops, ramps from depth) is NOT in the map yet: next.
+
+---------------------------------------------------------------------------------------
 fusion v40 - 2026-12-07
 
 NO CALIBRATED VALUE CHANGED. Only the terrain:=true camera program differs from v39.

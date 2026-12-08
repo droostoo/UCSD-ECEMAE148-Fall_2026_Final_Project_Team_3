@@ -49,6 +49,9 @@ Switches (name:=true or name:=false):
                        out on the same topics as before; added are /terrain/labels (a class per
                        pixel) and /terrain/overlay/compressed (the picture to watch in Foxglove).
                        Needs /home/projects/terrain_ai/.venv; settings: oak_terrain in fusion.yaml
+    terrain_map true   with camera and terrain: paint the terrain classes onto the map
+                       (terrain_map.py -> /terrain/map_points to look at, /terrain/grid as a cost
+                       layer). Publishes only
     camera_grid false  with camera: turn the depth into a map layer of obstacles
                        (obstacle_grid.py -> /camera/obstacle_grid). Needs localizer2:=true
                        for a grid that stays put
@@ -93,6 +96,7 @@ CONFIG = os.path.join(HERE, 'config', 'fusion.yaml')
 SCAN_FILTER = os.path.join(HERE, 'scan_filter.py')
 DEPTH_CLOUD = os.path.join(HERE, 'depth_cloud.py')
 OAK_TERRAIN = os.path.join(HERE, 'oak_terrain.py')
+TERRAIN_MAP = os.path.join(HERE, 'terrain_map.py')
 RC_TELEOP = os.path.join(HERE, 'rc_teleop.py')
 STARTUP_GUARD = os.path.join(HERE, 'startup_guard.py')
 OBSTACLE_GRID = os.path.join(HERE, 'obstacle_grid.py')
@@ -141,6 +145,7 @@ def generate_launch_description():
     camera = LaunchConfiguration('camera')
     camera_grid = LaunchConfiguration('camera_grid')
     terrain = LaunchConfiguration('terrain')
+    terrain_map = LaunchConfiguration('terrain_map')
     teleop = LaunchConfiguration('teleop')
     floor_filter = LaunchConfiguration('floor_filter')
     countdown = LaunchConfiguration('countdown')
@@ -171,6 +176,7 @@ def generate_launch_description():
         DeclareLaunchArgument('camera', default_value='true'),
         DeclareLaunchArgument('camera_grid', default_value='false'),
         DeclareLaunchArgument('terrain', default_value='false'),
+        DeclareLaunchArgument('terrain_map', default_value='true'),
         DeclareLaunchArgument('teleop', default_value='false'),
         DeclareLaunchArgument('floor_filter', default_value='false'),
         DeclareLaunchArgument('countdown', default_value='true'),
@@ -249,6 +255,12 @@ def generate_launch_description():
                  '-r', '__node:=oak_terrain', '--params-file', CONFIG],
             output='screen', name='oak_terrain',
             condition=both(camera, terrain)),
+        ExecuteProcess(
+            cmd=['python3', TERRAIN_MAP, '--ros-args',
+                 '-r', '__node:=terrain_map', '--params-file', CONFIG],
+            output='screen', name='terrain_map',
+            condition=IfCondition(PythonExpression(["'", camera, "' == 'true' and '", terrain, "' == 'true' and '",
+                                                    terrain_map, "' == 'true'"]))),
         Node(
             package='tf2_ros', executable='static_transform_publisher',
             name='tf_oak_to_picture',
