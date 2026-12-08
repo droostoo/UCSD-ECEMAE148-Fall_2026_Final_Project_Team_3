@@ -292,14 +292,9 @@ class Navigator(Node):
                 'outside the mapped floor or on an obstacle' if room < -self.car.radius + 0.03 else
                 'only %.2f m from something on the map; the car needs %.2f m' % (room + self.car.radius, self.car.radius)))
             return
-        start, moved = self.free_start(start)
-        if start is None:
-            self.say('goal ignored: the car stands where the saved map shows something within %.2f m of it, and there is no '
-                     'clear spot within 1 m. Drive it a little into the open and click again.' % self.car.radius)
+        if self.map.clearance(start[None])[0] < 0.05:
+            self.say('goal ignored: insufficient clearance at the measured start')
             return
-        if moved > 0.0:
-            self.say('the car stands too close to something on the saved map: planning from the clear spot %.2f m away' % moved)
-        self.start_now = start
         if math.hypot(*(goal - start)) < 0.5:
             self.say('goal ignored: it is under 0.5 m from the car')
             return
@@ -315,19 +310,14 @@ class Navigator(Node):
                                                                   ' (asking Nav2)' if self.nav2 is not None else ''))
         threading.Thread(target=self.make_plan, args=(self.plan_id, self.map, start, goal, here[2]), daemon=True).start()
 
-    def free_start(self, start, reach=1.0, step=0.05):
-        """v73: the car's spot, or the nearest spot within reach that the planners accept (clear of the saved
-        map's walls by the car's radius). On the car Nav2 refused to plan: "Start occupied" (8 Dec). -> (point, m moved)"""
-        if self.map.clearance(start[None])[0] >= self.car.ground_pad + 0.05:
-            return start, 0.0
-        r = np.arange(step, reach + 1e-9, step)
-        a = np.radians(np.arange(0, 360, 10))
-        cand = start + np.stack([np.outer(r, np.cos(a)).ravel(), np.outer(r, np.sin(a)).ravel()], axis=1)
-        ok = self.map.clearance(cand) >= self.car.ground_pad + 0.05     # our route search keeps this much more room
-        if not ok.any():
-            return None, 0.0
-        best = cand[ok][np.argmin(np.hypot(*(cand[ok] - start).T))]
-        return best, float(math.hypot(*(best - start)))
+    def queue_plan(self, m, plan, start, yaw, around, note, mine):
+        if mine != self.plan_id:
+            return
+        reason = nc.entry_error(m, plan, start, yaw)
+        if reason:
+            self.say('route rejected: ' + reason)
+            return
+        self.results.put((self.adopt, plan, start, yaw, around, note, mine))
 
     def make_plan(self, mine, m, start, goal, yaw, around=None):
         """around: the points seen now, when this is a way round something (the old plan stays if none is found).
@@ -348,7 +338,7 @@ class Navigator(Node):
                 theirs, why = self.ask_nav2(m, raw, start, goal)
                 self.say('Nav2: %s in %.1f s' % ('a route' if theirs is not None else 'nothing (%s)' % why, time.monotonic() - t1))
                 if theirs is not None:
-                    self.results.put((self.adopt, theirs, start, yaw, None, '', mine))
+                    self.queue_plan(m, theirs, start, yaw, None, '', mine)
                     if not self.compare:                    # v67 (you asked): Nav2 alone, ours is not worked out
                         return
                     t0 = time.monotonic()                   # ours, to compare: the car is already on its way
@@ -370,7 +360,7 @@ class Navigator(Node):
             if best is None:
                 self.say('no way round what is in the way: waiting' if around is not None else 'no way to that goal on this map')
                 return
-            self.results.put((self.adopt, best, start, yaw, around, note, mine))
+            self.queue_plan(m, best, start, yaw, around, note, mine)
         except Exception as e:                              # v59: say it, do not go silent
             import traceback
             self.get_logger().error(traceback.format_exc())
@@ -383,9 +373,11 @@ class Navigator(Node):
         if mine != self.plan_id:
             self.say('that plan was cancelled while it was being made')
             return False
-        if best.tightest < 0.95 * self.car.min_turn_radius:
-            note += ' WARNING: it has a %.1f m turn, tighter than the car can steer (%.2f m): it will run wide there' % (
-                best.tightest, self.car.min_turn_radius)
+        here = self.where()
+        if (here is None or np.linalg.norm(np.array(here[:2]) - self.origin - start) > 0.10
+                or abs(math.remainder(here[2] - yaw, 2 * math.pi)) > math.radians(5)):
+            self.say('route rejected: pose changed during planning')
+            return False
         off = nc.heading_off(best.xy, start[0], start[1], yaw)
         if around is not None and off > self.turn_limit:
             self.say('the way round starts %.0f deg off the car\'s nose: waiting' % math.degrees(off))
@@ -411,7 +403,7 @@ class Navigator(Node):
     def path_msg(self, xy):
         path = Path()
         path.header.frame_id, path.header.stamp = self.frame, self.get_clock().now().to_msg()
-        for x, y in xy[::3] + self.origin:
+        for x, y in np.vstack((xy[:-1:3], xy[-1])) + self.origin:
             p = PoseStamped()
             p.header = path.header
             p.pose.position.x, p.pose.position.y, p.pose.orientation.w = float(x), float(y), 1.0
@@ -433,7 +425,7 @@ class Navigator(Node):
             req.goal.pose.orientation.x = req.goal.pose.orientation.y = 0.0
             req.goal.pose.orientation.z, req.goal.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
         req.planner_id = 'GridBased'
-        req.use_start = start is not None                    # v73: from our (possibly nudged) start, else where TF says
+        req.use_start = start is not None                    # v73: from the measured start, else where TF says
         if start is not None:
             from geometry_msgs.msg import PoseStamped
             ps = PoseStamped()

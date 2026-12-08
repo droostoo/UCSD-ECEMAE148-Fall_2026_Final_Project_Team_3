@@ -104,6 +104,10 @@ def route(m, start, goal, grid=0.2, clear_full=1.0):
     k = max(1, int(round(grid / m.cell)))
     nx, ny = m.speed.shape[0] // k, m.speed.shape[1] // k
     cut = lambda a, f: f(f(a[:nx * k, :ny * k].reshape(nx, k, ny, k), axis=3), axis=1)
+    ends = np.asarray([start, goal], dtype=float)
+    if (not np.isfinite(ends).all() or (ends < 0).any()
+            or (ends >= np.array([nx, ny]) * (m.cell * k)).any()):
+        return None
     speed, dist = cut(m.speed_route, np.min), cut(m.dist, np.min)
     ease = np.clip((dist - m.car.radius) / (clear_full - m.car.radius), 0.3, 1.0)
     v = np.minimum(speed, m.car.v_top) * ease
@@ -144,6 +148,34 @@ def route(m, start, goal, grid=0.2, clear_full=1.0):
     pts = (np.array(cells[::-1], float) + 0.5) * step
     pts[0], pts[-1] = start, goal
     return pts
+
+
+def short_route(m, start, goal):
+    """Retry local requests at native resolution with the same inflated obstacles.
+
+    Crop only after inflation. Bound the fine search on the Pi and never move
+    the start, clear obstacles or accept a long detour as a short preview.
+    """
+    import copy
+    ends = np.asarray([start, goal], float)
+    if not np.isfinite(ends).all():
+        return None
+    direct = np.linalg.norm(ends[1] - ends[0])
+    if direct > 5.01 or m.cell >= 0.2:
+        return None
+    lo = np.maximum(0, np.floor((ends.min(axis=0) - 1.5) / m.cell).astype(int))
+    hi = np.minimum(m.speed.shape, np.ceil((ends.max(axis=0) + 1.5) / m.cell).astype(int))
+    if np.any(hi <= lo) or np.prod(hi - lo) > 40000:
+        return None
+    view = copy.copy(m)
+    box = tuple(slice(a, b) for a, b in zip(lo, hi))
+    for field in ('speed', 'speed_route', 'dist'):
+        setattr(view, field, getattr(m, field)[box])
+    offset = lo * m.cell
+    path = route(view, ends[0] - offset, ends[1] - offset, grid=m.cell)
+    if path is None or np.linalg.norm(np.diff(path, axis=0), axis=1).sum() > 2 * direct:
+        return None
+    return path + offset
 
 
 def resample(pts, ds):
@@ -269,7 +301,9 @@ def spline(pts, ds=0.1):
     fine = np.linspace(0, 1, max(50, len(pts) * 8))
     x, y = splev(fine, tck)
     length = np.concatenate([[0], np.cumsum(np.hypot(np.diff(x), np.diff(y)))])
-    uu = np.interp(np.arange(0, length[-1], ds), length, fine)
+    # Include both endpoints even when the length is an exact multiple of ds.
+    samples = np.linspace(0, length[-1], max(4, int(math.ceil(length[-1] / ds)) + 1))
+    uu = np.interp(samples, length, fine)
     x, y = splev(uu, tck)
     dx, dy = splev(uu, tck, der=1)
     ddx, ddy = splev(uu, tck, der=2)
@@ -314,6 +348,8 @@ def plan(m, start, goal, widths=(0.0, 0.5, 1.0), margins=(0.15, 0.4, 0.7), raw=N
     raw: a route from somewhere else (points, metres), e.g. Nav2's planner, to widen instead."""
     if raw is None:
         raw = route(m, start, goal)
+        if raw is None:
+            raw = short_route(m, start, goal)
     if raw is None:
         return None, []
     plans = []
@@ -426,6 +462,39 @@ class SimCar:
         """Where localisation says the car is (noisy, and off by `shift`)."""
         return (self.x + shift[0] + self.rng.normal(0, noise), self.y + shift[1] + self.rng.normal(0, noise),
                 self.yaw + self.rng.normal(0, math.radians(0.7)), self.v)
+
+
+def entry_error(m, plan, start, yaw):
+    """Short forward rollout in the planning worker, using the measured heading.
+
+    This is a rejection check on a static grid, not a collision guarantee.
+    Integrate at 20 Hz for up to 3 m or 20 seconds, whichever comes first.
+    """
+    if not np.isfinite([*start, yaw, plan.tightest, plan.min_clearance]).all():
+        return 'nonfinite pose or plan'
+    if plan.tightest < m.car.min_turn_radius or plan.min_clearance < 0:
+        return 'turn radius or map clearance'
+    if np.linalg.norm(plan.xy[0] - start) > 0.15:
+        return 'path starts away from the measured position'
+    sim = SimCar(m.car, *start, yaw, steer_bias=0.0, speed_error=1.0)
+    follower = Follower(m.car, plan)
+    travelled = 0.0
+    points = []
+    for _ in range(401):
+        points.append((sim.x, sim.y))
+        if follower.done(sim.x, sim.y, sim.v) or travelled >= 3.0:
+            break
+        speed, steer = follower.step(sim.x, sim.y, sim.yaw, sim.v)
+        sim.step(speed, steer, 0.05)
+        travelled += abs(sim.v) * 0.05
+    else:
+        return 'entry simulation did not progress'
+    xy = np.asarray(points)
+    if (not np.isfinite(xy).all() or (xy < 0).any()
+            or (xy >= np.array(m.speed.shape) * m.cell).any()
+            or m.clearance(xy).min() < 0.05):
+        return 'predicted entry lacks clearance'
+    return None
 
 
 def drive(m, plan, things=(), dt=0.02, control_hz=25, timeout=180.0, seed=0, noise=0.03, jump=None,
