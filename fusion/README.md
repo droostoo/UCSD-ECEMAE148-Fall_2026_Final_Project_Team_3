@@ -163,8 +163,15 @@ alone, as before). GPS needs no switch: the driver starts if the receiver is plu
 `gps_to_map.py` passes fixes on only while they agree with the car's own motion and after
 GPS has been lined up with the map, which takes a stretch of driving (about 25 m in
 simulation). `/gps/map_status` and the log say `NO FIX`, `POOR`, `LINING UP` or `IN USE`.
+Since v37 a fix is judged two ways, both against the car's own motion only: its step
+since the last fix, and whether the last ~20 fixes follow the path wheels + gyro drove
+(`shape_max_miss`, `shape_max_turn_deg`). The uncertainty the filter is given is the miss
+measured, never less than `gps_xy_std`. No fixes are passed on while the car stands. Going
+through a building, GPS drops out (`POOR` / `NO FIX`) and rejoins by itself with the same
+line-up, 5 to 20 s after the signal is clean.
 In the open, where the LiDAR sees too little to match, the SLAM position hardly counts
-and GPS + wheels + gyro carry the position. The map's axes are those of SLAM (where and
+and GPS + wheels + gyro carry the position. When the LiDAR sees enough again, SLAM's
+uncertainty comes back down over `settle_s` (3 s) so the position eases over. The map's axes are those of SLAM (where and
 which way the car started), not east/north. The east/north filter (`global_ekf:=true`,
 without mapping) still exists and is unchanged.
 
@@ -237,6 +244,8 @@ through the current settings with `python3 replay_all.py --gps`.
 - `config/map_filter.yaml` - the map filter (`ekf_map`), the SLAM relay and `gps_to_map`
 - `gps_to_map.py` - lets GPS into the map filter by itself when its fix is good and it has been lined up with the map
 - `slam_pose_relay.py` - slam_toolbox's `/pose` with a fixed uncertainty, for the SLAM + Kalman filter setup
+- `localizer_report.py` - from a recording: is localizer 2 behaving, how each path fits GPS, jumps, and settings worth trying (changes nothing)
+- `gps_check.py` - the GPS hand-over logic on six made-up drives (no arguments) or on recordings, old logic against new (changes nothing)
 - `trajectory_logger.py` - writes each replay's positions and map to `/home/projects/replays/<name>/`
 - `compare_runs.py` - table of end error, jumps and map size for every replay (no ROS needed)
 - `replay_all.py` - runs all replays at the same time and then `compare_runs.py`
@@ -250,6 +259,9 @@ through the current settings with `python3 replay_all.py --gps`.
 - `rc_teleop.py` - TX15 joystick -> `/teleop`, with kill switch and re-arm (`--check` to test without ROS); holds the car stopped during the startup countdown
 - `startup_guard.py` - the countdown after launching: HANDS OFF until everything is up and the gyro is zeroed
 - `imu_reader.py` - LSM6DSO gyroscope + accelerometer -> `/imu/data`, zeroes the gyro whenever the car is still (`--check` to test without ROS)
+- `oak_terrain.py` + `oak_camera.py` - with `camera:=true terrain:=true`: the camera run from the terrain environment (PP-LiteSeg from `terrain_ai`), publishing depth on the usual topics plus `/terrain/labels` and `/terrain/overlay/compressed` (`oak_camera.py --check` looks at the camera without ROS)
+- `imu_attitude.py` - the car's pitch and roll and its own acceleration from the IMU -> `/car/pitch_deg`, `/car/roll_deg`, `/car/accel`, `/imu/car` (publishes only; `attitude:=false` leaves it out)
+- `imu_plate.py` - from a recording of the car standing, turned half a turn, standing: how the IMU's plate sits on the car; `--save` writes `config/imu_plate.yaml` for `imu_attitude.py` (`--selftest` runs anywhere)
 
 ## Things to know
 - `vesc_to_odom` must NOT publish TF (`publish_tf: false` in `vesc_odom.yaml`);

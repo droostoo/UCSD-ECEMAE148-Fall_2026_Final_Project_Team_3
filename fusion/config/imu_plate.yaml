@@ -1,0 +1,9 @@
+# Written by imu_plate.py on 2026-12-08 03:32 from /home/projects/bags/plate1.
+# 3 stands, floor slope 0.19 deg, stands agree to 0.15 deg.
+# Read by imu_attitude.py at launch. Delete this file to go back to "plate level".
+imu_attitude:
+  ros__parameters:
+    plate_pitch: -0.06716       # rad = -3.85 deg  (SENSOR_MOUNTS convention)
+    plate_roll: -0.02253        # rad = -1.29 deg
+    rest_g: 10.1050             # m/s2 the accelerometer reads standing still
+    plate_source: "plate1, 2026-12-08"

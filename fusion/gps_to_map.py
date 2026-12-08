@@ -20,12 +20,22 @@ Started by localizer2.launch.py when the GPS receiver is plugged in. Nothing has
               between the two is known to align_use_std_deg. Nothing is passed on yet.
   IN USE      every good fix is passed to the map filter as a position on the map.
 
-The test for POOR compares GPS only with the car's own motion over the last few seconds,
-never with where the filter thinks the car is. So a filter that has drifted cannot make
-good GPS look bad (that was the 37 m problem on 2 Dec).
+The tests for POOR compare GPS only with the car's own motion, never with where the map
+filter thinks the car is. So a filter that has drifted cannot make good GPS look bad (that
+was the 37 m problem on 2 Dec). There are two (the second since v37, after 3 Dec):
+  steps   each fix-to-fix step against how far the wheels and gyro say the car moved
+  shape   the last ~20 fixes laid over the path the local filter (wheels + gyro) drove in
+          the same seconds. Wheels + gyro are good to centimetres over 20 s, so what does
+          not fit is GPS error: wandering near buildings, lagging, smoothing at low speed.
 
-How uncertain a passed-on position is: gps_xy_std, plus what the remaining doubt about
-the turn between map and east/north is worth at that distance from where they were lined up.
+How uncertain a passed-on position is: gps_xy_std or that measured shape miss, whichever is
+larger, plus what the remaining doubt about the turn between map and east/north is worth at
+that distance from where they were lined up. The doubt about the turn is worked out from the
+miss actually measured, not from an assumed 1 m.
+
+Fixes are not passed on while the car stands still (the wheels already say it is not moving,
+and a standing GPS only wanders). If GPS follows the car's path but stays far from the map
+for align_redo_after fixes in a row, the line-up is done again from scratch.
 
 The GPS antenna is not at the rear axle and each fix is about gps_delay_s old; both are
 corrected with the map filter's own heading and speed.
@@ -89,7 +99,10 @@ class GpsToMap:
     def __init__(self, gps_xy_std=1.0, antenna=(0.186, 0.050), gps_delay_s=0.3,
                  step_tolerance=1.0, step_history=8, step_min=5,
                  align_min_pairs=12, align_use_std_deg=3.0, align_freeze_std_deg=1.0,
-                 align_max_miss=2.0, pair_spacing=0.5, max_pairs=400, fix_timeout=3.0):
+                 align_max_miss=2.0, pair_spacing=0.5, max_pairs=400, fix_timeout=3.0,
+                 shape_fixes=20, shape_window_s=30.0, shape_min_fixes=8, shape_min_radius=2.0,
+                 shape_max_miss=1.5, shape_max_turn_deg=6.0, min_speed=0.2, align_redo_after=30,
+                 legacy=False):
         self.gps_xy_std = gps_xy_std
         self.antenna = antenna
         self.delay = gps_delay_s
@@ -103,6 +116,21 @@ class GpsToMap:
         self.pair_spacing = pair_spacing
         self.max_pairs = max_pairs
         self.fix_timeout = fix_timeout
+        self.shape_window_s = shape_window_s
+        self.shape_min_fixes = shape_min_fixes
+        self.shape_min_radius = shape_min_radius
+        self.shape_max_miss = shape_max_miss
+        self.shape_max_turn = math.radians(shape_max_turn_deg)
+        self.local_turn = None        # turn between east/north and the local filter's frame, learned as we go
+        self.turned = 0               # fixes in a row whose path was turned against that
+        self.min_speed = min_speed
+        self.align_redo_after = align_redo_after
+        self.legacy = legacy          # True = decide as v36 did (for comparing on a recording)
+        self.recent = deque(maxlen=shape_fixes)    # (t, east, north, local x, local y)
+        self.shape_miss = None        # m: how far GPS is from the car's own path over the last fixes
+        self.shape_len = 0.0          # m: how much path that was judged on
+        self.map_gap = deque(maxlen=20)            # m: GPS on the map against the map filter's path
+        self.apart = 0                # fixes in a row with GPS far from the map
         self.origin = None            # (lat0, lon0, metres per degree east, north)
         self.last = None              # (t, east, north, local x, local y)
         self.pairs = []
@@ -131,12 +159,59 @@ class GpsToMap:
             return False, f'GPS steps differ from the car\'s motion by {median:.1f} m'
         return True, ''
 
+    def shape(self, t):
+        """Lay the recent fixes over the local filter's path of the same seconds.
+        -> (typical miss in m, path length judged on, turn, how well the turn is known)
+           or (None, 0, 0, 0) when the car has not moved enough to judge."""
+        pts = [p for p in self.recent if t - p[0] <= self.shape_window_s]
+        if len(pts) < self.shape_min_fixes:
+            return None, 0.0, 0.0, 0.0
+        n = len(pts)
+        cx, cy = sum(p[3] for p in pts) / n, sum(p[4] for p in pts) / n
+        if math.sqrt(sum((p[3] - cx) ** 2 + (p[4] - cy) ** 2 for p in pts) / n) < self.shape_min_radius:
+            return None, 0.0, 0.0, 0.0
+        turn, _, _, miss, spread, _ = fit_turn_and_shift([(p[1], p[2], p[3], p[4]) for p in pts])
+        length = sum(math.hypot(b[3] - a[3], b[4] - a[4]) for a, b in zip(pts, pts[1:]))
+        return miss, length, turn, max(self.gps_xy_std, miss) / math.sqrt(spread) if spread > 0 else math.inf
+
+    def shape_ok(self, t):
+        """The shape test. -> (ok, reason). Updates shape_miss when it could judge."""
+        miss, length, turn, turn_std = self.shape(t)
+        if miss is None:
+            return True, ''
+        self.shape_miss, self.shape_len = miss, length
+        if miss > self.shape_max_miss:
+            return False, f'GPS does not follow the path the car drove ({miss:.1f} m off over the last {length:.0f} m)'
+        # A GPS that slides steadily sideways still fits the path, but turned. The turn between
+        # east/north and the local filter's frame only changes as slowly as the gyro drifts.
+        if self.local_turn is None:
+            if turn_std < math.radians(3.0):
+                self.local_turn = turn
+            return True, ''
+        off = wrap(turn - self.local_turn)
+        if abs(off) > max(self.shape_max_turn, 3.0 * turn_std):
+            self.turned += 1
+            if self.turned > 2 * self.recent.maxlen:           # it has stayed turned: the old value was the wrong one
+                self.local_turn, self.turned = turn, 0
+                return True, ''
+            return False, (f'GPS is sliding: its path is turned {math.degrees(abs(off)):.0f} deg against '
+                           f'the path the car drove')
+        self.turned = 0
+        self.local_turn = wrap(self.local_turn + 0.1 * off)
+        return True, ''
+
+    def typical_gap(self):
+        g = sorted(self.map_gap)
+        return g[len(g) // 2] if len(g) >= 5 else None
+
     def usable_fit(self):
         return (self.fit is not None and self.fit[4] <= self.align_use_std
                 and self.fit[3] <= self.align_max_miss)
 
     def no_fix(self, why='the receiver reports no position'):
         self.steps.clear()
+        self.recent.clear()
+        self.shape_miss = None
         self.last = None
         self.state, self.reason = 'NO FIX', why
 
@@ -152,27 +227,36 @@ class GpsToMap:
             self.state, self.reason = 'POOR', 'waiting for the local filter'
             return None
         e, n = self.to_enu(lat, lon)
+        car_step = 0.0
         if self.last is not None and 0.0 < t - self.last[0] <= self.fix_timeout:
             gps_step = math.hypot(e - self.last[1], n - self.last[2])
             car_step = math.hypot(local_xy[0] - self.last[3], local_xy[1] - self.last[4])
             self.steps.append((abs(gps_step - car_step), gps_step < 0.03 and car_step > 0.3))
         elif self.last is not None:
-            self.steps.clear()                    # a gap: start the check again
+            self.steps.clear()                    # a gap: start the checks again
+            self.recent.clear()
         self.last = (t, e, n, local_xy[0], local_xy[1])
+        self.recent.append(self.last)
 
         ok, why = self.steps_ok()
         if not ok:
             self.state, self.reason = 'POOR', why
             return None
+        if not self.legacy:
+            ok, why = self.shape_ok(t)
+            if not ok:
+                self.state, self.reason = 'POOR', why
+                return None
         if map_pose is None:
             self.state, self.reason = 'LINING UP', 'waiting for the map filter'
             return None
         x, y, yaw, speed = map_pose
+        noise = self.gps_xy_std if self.legacy else max(self.gps_xy_std, self.shape_miss or 0.0)
         ax, ay = rotate(self.antenna[0], self.antenna[1], yaw)       # rear axle -> antenna, on the map
         bx, by = rotate(speed * self.delay, 0.0, yaw)                # distance driven since the fix was taken
+        ant_then = (x + ax - bx, y + ay - by)                        # where the antenna was when the fix was taken
 
         if not self.frozen:
-            ant_then = (x + ax - bx, y + ay - by)                    # where the antenna was when the fix was taken
             if not self.pairs or math.hypot(ant_then[0] - self.pairs[-1][2],
                                             ant_then[1] - self.pairs[-1][3]) >= self.pair_spacing:
                 self.pairs.append((e, n, ant_then[0], ant_then[1]))
@@ -180,7 +264,8 @@ class GpsToMap:
                     self.pairs.pop(0)
                 if len(self.pairs) >= self.align_min_pairs:
                     turn, sx, sy, miss, spread, middle = fit_turn_and_shift(self.pairs)
-                    turn_std = self.gps_xy_std / math.sqrt(spread) if spread > 0 else math.inf
+                    doubt = self.gps_xy_std if self.legacy else max(noise, miss)
+                    turn_std = doubt / math.sqrt(spread) if spread > 0 else math.inf
                     self.fit = (turn, sx, sy, miss, turn_std, middle)
                     if turn_std <= self.align_freeze_std and miss <= self.align_max_miss:
                         self.frozen = True
@@ -200,10 +285,31 @@ class GpsToMap:
         px, py = rotate(e, n, turn)
         px, py = px + sx, py + sy                                    # antenna on the map, when the fix was taken
         far = math.hypot(px - middle[0], py - middle[1])
-        std = math.sqrt(self.gps_xy_std ** 2 + (turn_std * far) ** 2)
+        if not self.legacy:
+            noise = max(noise, miss)                                 # never claim better than the line-up fitted
+        std = math.sqrt(noise ** 2 + (turn_std * far) ** 2)
         self.state = 'IN USE'
         self.reason = (f'turn {math.degrees(turn):+.1f} deg known to {math.degrees(turn_std):.1f} deg'
                        + (', settled' if self.frozen else ', still refining'))
+        if self.legacy:
+            return px - ax + bx, py - ay + by, std
+
+        # how far GPS and the map filter are apart (for the status line, and to redo a line-up
+        # that has stopped fitting; never a reason to call the GPS itself poor)
+        self.map_gap.append(math.hypot(px - ant_then[0], py - ant_then[1]))
+        gap = self.typical_gap()
+        if gap is not None:
+            self.reason += f'; GPS and map {gap:.1f} m apart'
+            self.apart = self.apart + 1 if gap > 2.0 * self.align_max_miss else 0
+            if self.apart >= self.align_redo_after:
+                self.pairs, self.fit, self.frozen, self.apart = [], None, False, 0
+                self.map_gap.clear()
+                self.state = 'LINING UP'
+                self.reason = f'GPS and map came {gap:.1f} m apart: lining up again'
+                return None
+        if abs(speed) < self.min_speed and car_step < 0.5 * self.min_speed:
+            self.reason += '; car standing, fix not passed on'
+            return None
         return px - ax + bx, py - ay + by, std
 
     # --- GPS course (a heading in east/north) ---
@@ -244,7 +350,11 @@ def main():
                 align_min_pairs=int(p('align_min_pairs', 12).value),
                 align_use_std_deg=float(p('align_use_std_deg', 3.0).value),
                 align_freeze_std_deg=float(p('align_freeze_std_deg', 1.0).value),
-                align_max_miss=float(p('align_max_miss', 2.0).value))
+                align_max_miss=float(p('align_max_miss', 2.0).value),
+                shape_max_miss=float(p('shape_max_miss', 1.5).value),
+                shape_max_turn_deg=float(p('shape_max_turn_deg', 6.0).value),
+                min_speed=float(p('min_speed', 0.2).value),
+                align_redo_after=int(p('align_redo_after', 30).value))
             self.map_frame = p('map_frame', 'map').value
             self.local = None
             self.map_pose = None

@@ -26,6 +26,8 @@ slam_pose_relay:
     open_xy_std: 3.0              # m   - SLAM position then hardly counts ...
     open_yaw_std_deg: 30.0        # deg - ... and neither does its heading
     # (min_points, min_sectors and the open_ values are first estimates, not yet tried outdoors)
+    settle_s: 3.0                 # s   - when the LiDAR sees enough again, come down from the open_ values
+                                  #       to the trusted ones over this long instead of at once (0 = at once)
 
 gps_to_map:
   ros__parameters:
@@ -45,6 +47,14 @@ gps_to_map:
     align_use_std_deg: 3.0        # deg - GPS is used once the turn between map and east/north is known this well
     align_freeze_std_deg: 1.0     # deg - and the line-up stops changing once it is known this well
     align_max_miss: 2.0           # m   - typical miss allowed between GPS and map when lined up
+    # Since v37 (after the 3 Dec drives). All of these judge GPS by the car's own motion only:
+    shape_max_miss: 1.5           # m   - the last ~20 fixes laid over the path wheels + gyro drove: further off
+                                  #       than this and GPS is POOR. Below it, this miss (or gps_xy_std if larger)
+                                  #       is the uncertainty the filter is given.
+    shape_max_turn_deg: 6.0       # deg - ... and their path may not be turned by more than this (a sliding GPS)
+    min_speed: 0.2                # m/s - no fixes are passed on while the car stands
+    align_redo_after: 30          # fixes in a row with GPS over 2 x align_max_miss from the map before the
+                                  #       line-up is done again from scratch
 
 ekf_map:
   ros__parameters:

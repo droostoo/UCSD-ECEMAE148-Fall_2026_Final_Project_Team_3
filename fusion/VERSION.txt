@@ -1,3 +1,179 @@
+fusion v40 - 2026-12-07
+
+NO CALIBRATED VALUE CHANGED. Only the terrain:=true camera program differs from v39.
+
+FIRST RUN OF THE CAMERA PROGRAM ON THE CAR (7 Dec, oak_camera.py --check): it started first
+time. Link USB 3, depth lined up with colour, depth about 9 pictures a second, terrain network
+about 4 a second (5 Dec on the old cable: 1.9 for both).
+
+CHANGED BECAUSE OF WHAT THAT RUN SHOWED:
+  * Depth settings in terrain mode: confidence 200, speckle filter and spatial filter (carried
+    over from config/oak.yaml in v39) are now OFF. Same scene, one after the other: a reading on
+    56% of pixels without them, 16% with all three. Which of the three is to blame is not known
+    yet. They are still there to switch on: oak_terrain in config/fusion.yaml.
+    Without them the depth may hold more wrong points; that has not been looked at yet.
+  * The start-up line no longer says "OVER 8% APART, CHECK" about the focal length. The picture's
+    own figure (fx 542.8 at 768 wide, a 70.6 degree view) is right; the stored calibration is for
+    a narrower crop of the sensor. The ROS driver's picture was that narrower crop, so in
+    terrain mode the camera sees about 9% wider than before.
+
+STILL NOT DONE:
+  * The launch with terrain:=true has not been run yet (only the camera half by hand).
+  * Colour keeps its lens distortion, so labels and depth disagree slightly at the picture edges.
+
+---------------------------------------------------------------------------------------
+fusion v39 - 2026-12-07
+
+NO CALIBRATED VALUE CHANGED. With terrain:=false (the default) everything starts exactly as in v38.
+
+NEW, OFF BY DEFAULT (you asked on 7 Dec for the team's terrain network inside the launch):
+  godspeed.launch.py camera:=true terrain:=true
+    The camera is then run by oak_terrain.py instead of the ROS camera driver:
+      oak_camera.py    runs in the terrain environment (/home/projects/terrain_ai/.venv), owns the
+                       camera, runs PP-LiteSeg on it. Its camera calls follow
+                       terrain_ai/oak_dashboard.py and oak_rgbd_test.py (A. Stewart's work); those
+                       files are not changed.
+      oak_terrain.py   the ROS half: starts oak_camera.py and publishes what it sends.
+    Why two halves: the network needs depthai 3.13 + depthai_nodes, which ROS's Python does not
+    have, and that environment cannot load ROS. They talk over a private pipe (no network port;
+    the web page on port 8080 is not started).
+    Topics:
+      /oak/stereo/image_raw, /oak/stereo/camera_info    depth, as before (same names, size 768x432,
+                       10 a second asked for, frame oak_rgb_camera_optical_frame), so depth_cloud.py,
+                       obstacle_grid.py and the startup countdown work unchanged
+      /terrain/labels, /terrain/camera_info             a class number per pixel (list in oak_terrain.py)
+      /terrain/overlay/compressed                       the picture with classes painted on: watch this
+      /oak/rgb/image_raw/compressed                     the colour picture the network saw
+      /oak/status                                       link speed and picture rates
+    Depth is lined up with the colour camera, and each picture carries the time it was taken.
+    If the network cannot start (model not stored and no internet), depth runs alone and says so.
+    If the camera half stops, the ROS half prints its last lines and starts it again.
+    Settings: oak_terrain in config/fusion.yaml. config/oak.yaml is not used in this mode; the
+    depth settings it held (confidence 200, speckle and spatial filter, left-right check, subpixel)
+    are asked of the camera again, and the start-up lines say which were accepted.
+
+CHECK BY HAND (launch stopped; no ROS involved):
+    cd /home/projects/terrain_ai
+    /home/projects/terrain_ai/.venv/bin/python /home/projects/final_project/fusion/oak_camera.py --check
+
+NOT TESTED ON THE CAR - THIS IS THE RISKIEST PART OF v39:
+  * oak_camera.py was written without the camera or its library to hand. It was run only against
+    a stand-in for the library. The calls copied from the team's scripts are proven on the car;
+    the new ones (depth lined up with colour, reading focal length from the picture, capture
+    times, link speed) follow Luxonis's documentation and each falls back if refused.
+  * Expected focal length for the 768-wide depth picture: about 560. The start-up line prints it.
+  * Picture rates are unknown. The team measured 1.9 a second for the network and for depth on
+    5 Dec. If the link line says USB 2, that is the likely limit: the network's result is large.
+  * /terrain/labels is not used by anything yet (no cost-map layer reads it).
+
+---------------------------------------------------------------------------------------
+fusion v38 - 2026-12-07
+
+NO CALIBRATED VALUE CHANGED (steering centre 0.5112, wheel model, mounts, TX15 limits as v37).
+Nothing about where the car thinks it is changes: no filter reads anything new.
+
+NEW, ON BY DEFAULT (you asked for the IMU attitude program on 7 Dec; it only publishes):
+  imu_attitude.py   The car's pitch and roll from the IMU, started with the IMU by godspeed.
+                    attitude:=false leaves it out.
+                      /car/pitch_deg   nose UP is positive (a ramp up reads +)
+                      /car/roll_deg    right side DOWN is positive
+                      /car/accel       the car's own acceleration, gravity taken off (x forward, y left)
+                      /imu/car         gyro and accelerometer turned into the car's frame
+                    The gyro carries the tilt; the accelerometer corrects it when it can be
+                    believed. The car's own acceleration is taken off first, using the wheels
+                    (change of speed, and speed x turn rate in corners), so a launch does not
+                    read as a hill. Settings: imu_attitude in config/fusion.yaml.
+
+NEW TOOL (reads a recording; writes one file, and only with --save):
+  imu_plate.py <recording> [--save]   How the IMU's plate sits on the car. Record the car
+                    standing still, turned half a turn, standing still again (a third stand a
+                    quarter turn on gives a check figure). Turning the car tells the plate's
+                    tilt from the floor's slope. --save writes config/imu_plate.yaml, which
+                    imu_attitude.py reads at the next launch. Without that file the plate
+                    counts as level and the readings carry its tilt (a degree or two, constant).
+                    Delete the file to go back. imu_plate.py --selftest runs anywhere.
+                    The plate's tilt is deliberately NOT put into SENSOR_MOUNTS: the filters
+                    use only the turn rate, which a degree or two of tilt does not change.
+
+HOW IT DID ON MADE-UP DRIVES (stand, 3 m/s2 launch, 6 degree ramp, corner at 3.6 m/s2, 4 m/s2 stop):
+  worst pitch error 0.25 deg, worst roll error 0.2 deg; the ramp read 5.9 of 6.0 deg.
+  Left alone, the accelerometer would have read 17 deg in the launch and 20 in the corner.
+  Wheels 30% off in launches and stops: ramp 5.8 deg. Two minutes on rough ground (shaking
+  1.5 m/s2) with the gyro 0.05 deg/s off: typical error 0.3 deg, worst 1.0.
+  imu_plate.py found a made-up plate tilt to 0.05 deg on a floor sloping 0.8 deg.
+
+NOT TESTED ON THE CAR:
+  * imu_attitude.py and imu_plate.py have run only on made-up data. First run: lift the
+    nose by hand and watch /car/pitch_deg go positive.
+  * wheel_lag (0.17 s) assumes how late /odometry/local reports a change of speed. If
+    /car/pitch_deg kicks at the start and end of a launch, that is the number to tune.
+  * The plate's tilt cannot be told from the accelerometer's own zero error (around a
+    degree for this kind of chip). The correction removes both together.
+  * The accelerometer reads 1.03 g standing still. Slopes come out about 3% small.
+  * v37's GPS logic has still not been driven (see below).
+
+---------------------------------------------------------------------------------------
+fusion v37 - 2026-12-03
+
+NO CALIBRATED VALUE CHANGED (steering centre 0.5112, wheel model, mounts, TX15 limits as v36).
+
+WHAT BEHAVES DIFFERENTLY (you asked on 3 Dec: GPS must go out and come back in by itself,
+also through a building, and must not be believed more than it deserves):
+  gps_to_map.py     How GPS is judged and passed to the map filter. Still judged ONLY against
+                    the car's own motion, never against where the filter thinks the car is.
+    * Path-shape test: the last ~20 fixes are laid over the path wheels + gyro drove in the
+      same seconds. More than shape_max_miss (1.5 m) off -> POOR, nothing passed on.
+    * Sliding test: the same fit may not be turned more than shape_max_turn_deg (6) against
+      what it has been so far (a GPS drifting steadily sideways fits, but turned).
+    * Uncertainty given to the filter = the measured miss (path shape, line-up), never less
+      than gps_xy_std (1.0 m). Before: always 1.0 m.
+    * The line-up's own certainty is worked out from the miss measured, not an assumed 1 m.
+    * No fixes are passed on while the car stands (min_speed 0.2 m/s).
+    * If GPS follows the car but stays over 4 m from the map for 30 fixes, the line-up is
+      done again from scratch (align_redo_after).
+    * Through a building: the line-up is kept, so GPS rejoins without lining up again,
+      5 to 20 s after the signal is clean.
+  slam_pose_relay.py  When the LiDAR sees enough again after open ground, SLAM's uncertainty
+                    comes down from the open value to the trusted one over settle_s (3 s)
+                    instead of at once, so the position eases over instead of snapping.
+                    settle_s: 0 gives v36's behaviour.
+  Indoors with no GPS nothing changes, except the 3 s easing after open ground (which does
+  not occur indoors: the LiDAR always sees enough there).
+
+NEW TOOLS (read recordings, change nothing):
+  localizer_report.py <recording>   is localizer 2 behaving: rates, gyro, GPS states, each
+                    path against GPS, jumps (SLAM's own corrections are told apart), wheel
+                    speed against GPS, verdict and suggested settings. Fixed since the copy
+                    you ran on 3 Dec: reads each setting from the right file (it showed
+                    "min_points 3"), leaves out GPS-based suggestions when GPS did not fit
+                    the drive, judges the wheels only at 1.5 m/s and above.
+  gps_check.py      no arguments: six made-up drives (open, building, bouncing signal,
+                    sliding GPS, frozen GPS, walking pace) through the v36 and v37 logic with
+                    PASS/FAIL. With recordings: the same comparison on real drives.
+
+WHAT THE 3 DEC RECORDINGS SAY (your run of gps_check.py, v36 logic -> v37 logic):
+  outdoor_imu1 (jittery, reversing)  pulls over 0.5 m caused by GPS: 58 -> 0; snap-backs by
+                    SLAM: 28 -> 4 (biggest 8.2 m -> 2.1 m); fixes passed on: 86% -> 18%.
+  outdoor_imu3 (clean, walking pace) GPS stays held out (6% passed, biggest pull 0.02 m).
+  The filter inside gps_check.py is a small stand-in for ekf_map. Its v36 run reproduced
+  what the car logged that night (same states at the same seconds, biggest snap 8.16 m
+  against the car's 8.20 m).
+
+NOT DONE YET, AND NOT TESTED ON THE CAR:
+  * v37 has not been driven. First drive: watch /gps/map_status and run localizer_report.py.
+  * GPS still has little say while the LiDAR sees enough (SLAM is trusted to 5 cm). The
+    "GPS anchor" mode discussed on 3 Dec (SLAM for motion, GPS for the long run) is not in
+    this version.
+  * Every new number (1.5 m, 6 deg, 30 fixes, 3 s) is a first estimate from two recordings
+    and the made-up drives.
+  * This receiver reads low below about 1.5 m/s; GPS can only be judged properly on a
+    drive at 2 m/s or more in the open.
+
+CLEANUP ON THE CAR (container, once, after deploying v37): the candidate copy is now the
+real file.
+  rm -v /home/projects/final_project/fusion/gps_to_map_new.py
+
+---------------------------------------------------------------------------------------
 fusion v36 - 2026-12-03
 
 NO CALIBRATED VALUE CHANGED (steering centre 0.5112, wheel model, mounts, TX15 limits as v35).

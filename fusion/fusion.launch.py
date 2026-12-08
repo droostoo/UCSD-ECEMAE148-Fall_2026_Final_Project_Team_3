@@ -39,6 +39,8 @@ CONFIG = os.path.join(HERE, 'config', 'fusion.yaml')
 HELPER = os.path.join(HERE, 'fusion_helpers.py')
 IMU_READER = os.path.join(HERE, 'imu_reader.py')
 IMU_TOPIC = '/imu/data'
+IMU_ATTITUDE = os.path.join(HERE, 'imu_attitude.py')
+IMU_PLATE = os.path.join(HERE, 'config', 'imu_plate.yaml')    # written by imu_plate.py --save; absent = plate counts as level
 
 # ---------------------------------------------------------------------------
 # Sensor positions relative to base_link, in metres and radians.
@@ -111,6 +113,7 @@ def generate_launch_description():
     wake_odom = LaunchConfiguration('wake_odom')
     wheel_model = LaunchConfiguration('wheel_model')
     imu = LaunchConfiguration('imu')
+    attitude = LaunchConfiguration('attitude')
 
     def global_and_imu(want_imu):
         return IfCondition(PythonExpression(
@@ -127,6 +130,7 @@ def generate_launch_description():
         DeclareLaunchArgument('wake_odom', default_value='true'),
         DeclareLaunchArgument('wheel_model', default_value='true'),
         DeclareLaunchArgument('imu', default_value='false'),
+        DeclareLaunchArgument('attitude', default_value='true'),
     ])
 
     # --- where each sensor sits on the car ---
@@ -142,6 +146,20 @@ def generate_launch_description():
         cmd=['python3', IMU_READER, '--ros-args',
              '-r', '__node:=imu_reader', '--params-file', CONFIG],
         output='screen', name='imu_reader',
+    ))
+
+    # --- the car's pitch and roll from the IMU (/car/pitch_deg, /car/roll_deg). Publishes only. ---
+    # The plate's own tilt is NOT in SENSOR_MOUNTS (the filters use only the turn rate, which a
+    # degree or two of tilt does not change): it is in config/imu_plate.yaml, measured by imu_plate.py.
+    imu_x, imu_y, _, imu_yaw, _, _ = SENSOR_MOUNTS['imu']
+    attitude_cmd = ['python3', IMU_ATTITUDE, '--ros-args', '-r', '__node:=imu_attitude', '--params-file', CONFIG]
+    if os.path.exists(IMU_PLATE):
+        attitude_cmd += ['--params-file', IMU_PLATE]
+    attitude_cmd += ['-p', 'mount_yaw:=%r' % float(imu_yaw), '-p', 'lever_x:=%r' % float(imu_x),
+                     '-p', 'lever_y:=%r' % float(imu_y)]
+    ld.add_action(ExecuteProcess(
+        condition=IfCondition(PythonExpression(["'", imu, "' == 'true' and '", attitude, "' == 'true'"])),
+        cmd=attitude_cmd, output='screen', name='imu_attitude',
     ))
 
     # --- GPS driver: /fix (position) and /vel (course + speed) ---

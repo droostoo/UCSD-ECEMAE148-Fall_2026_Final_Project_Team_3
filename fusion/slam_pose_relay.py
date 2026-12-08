@@ -15,6 +15,11 @@ be trusted to 5 cm then, or GPS could never correct it. So this node also watche
 fewer than min_sectors of the twelve 30-degree directions around the car, the position is
 passed on with open_xy_std / open_yaw_std_deg instead (large: it then hardly counts).
 
+When the LiDAR sees enough again (the car drives up to a building after open ground), the
+position is not trusted to xy_std at once: its uncertainty comes down from the open value
+over settle_s seconds. Whatever gap built up between SLAM and the GPS-led position in the
+open is then closed over a few seconds instead of in one jump (since v37).
+
 Used by localizer2.launch.py (the map filter on the car) and replay.launch.py setup:=slam_ekf.
 """
 import math
@@ -45,6 +50,14 @@ def enough_to_match(points, sectors, min_points, min_sectors):
     return points >= min_points and sectors >= min_sectors
 
 
+def eased(trusted, open_, since_back, settle_s):
+    """Uncertainty `since_back` seconds after the LiDAR saw enough again: from the open value
+    down to the trusted one over settle_s, in equal ratios (3 m, 1.1 m, 0.4 m, 0.14 m, 0.05 m)."""
+    if settle_s <= 0 or since_back >= settle_s:
+        return trusted
+    return trusted * (open_ / trusted) ** (1.0 - max(since_back, 0.0) / settle_s)
+
+
 def fixed_covariance(xy_std, yaw_std_rad):
     """6x6 row-major covariance: x, y, z, roll, pitch, yaw."""
     c = [0.0] * 36
@@ -60,10 +73,14 @@ class SlamPoseRelay(Node):
         p = self.declare_parameter
         pose_in = p('pose_in', '/pose').value
         pose_out = p('pose_out', '/slam/pose').value
-        self.cov = fixed_covariance(float(p('xy_std', 0.05).value),
-                                    math.radians(float(p('yaw_std_deg', 2.0).value)))
-        self.open_cov = fixed_covariance(float(p('open_xy_std', 3.0).value),
-                                         math.radians(float(p('open_yaw_std_deg', 30.0).value)))
+        self.xy_std = float(p('xy_std', 0.05).value)
+        self.yaw_std = math.radians(float(p('yaw_std_deg', 2.0).value))
+        self.open_xy_std = float(p('open_xy_std', 3.0).value)
+        self.open_yaw_std = math.radians(float(p('open_yaw_std_deg', 30.0).value))
+        self.settle_s = float(p('settle_s', 3.0).value)
+        self.back_at = None            # when the LiDAR saw enough again after open ground
+        self.cov = fixed_covariance(self.xy_std, self.yaw_std)
+        self.open_cov = fixed_covariance(self.open_xy_std, self.open_yaw_std)
         self.min_points = int(p('min_points', 60).value)
         self.min_sectors = int(p('min_sectors', 4).value)
         self.max_range = float(p('max_range', 12.0).value)
@@ -82,6 +99,7 @@ class SlamPoseRelay(Node):
         ok = enough_to_match(points, sectors, self.min_points, self.min_sectors)
         if ok != self.supported:
             self.supported = ok
+            self.back_at = self.get_clock().now().nanoseconds * 1e-9 if ok else None
             self.get_logger().info(
                 'LiDAR sees enough again: SLAM position trusted.' if ok else
                 f'LiDAR sees too little ({points} readings in {sectors} of 12 directions): '
@@ -89,6 +107,14 @@ class SlamPoseRelay(Node):
 
     def on_pose(self, msg):
         msg.pose.covariance = self.cov if self.supported else self.open_cov
+        if self.supported and self.back_at is not None:
+            since = self.get_clock().now().nanoseconds * 1e-9 - self.back_at
+            if since < self.settle_s:
+                msg.pose.covariance = fixed_covariance(
+                    eased(self.xy_std, self.open_xy_std, since, self.settle_s),
+                    eased(self.yaw_std, self.open_yaw_std, since, self.settle_s))
+            else:
+                self.back_at = None
         self.pub.publish(msg)
         self.count += 1
         if self.count == 1:

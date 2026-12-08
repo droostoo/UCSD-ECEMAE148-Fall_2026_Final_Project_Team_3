@@ -99,6 +99,24 @@ imu_reader:
     speed_to_erpm_offset: 256.33
     stopped_erpm: 150.0
 
+imu_attitude:
+  ros__parameters:
+    # The car's pitch and roll from the IMU (imu_attitude.py, godspeed attitude:=true). Publishes
+    # /car/pitch_deg, /car/roll_deg, /car/accel, /imu/car. Feeds no filter.
+    # How the plate sits on the car is NOT set here: it is measured by imu_plate.py --save, which
+    # writes config/imu_plate.yaml (plate_pitch, plate_roll, rest_g). Without that file: level.
+    imu_in: /imu/data
+    odom_in: /odometry/local
+    publish_every: 4              # of the IMU's 104 readings a second: 4 = 26 messages a second
+    tau: 3.0                      # s      - driving: how gently the tilt is eased towards the accelerometer
+    tau_still: 0.3                # s      - parked: the same, firmly
+    smooth: 0.3                   # s      - the accelerometer is averaged over about this long first (shaking)
+    wheel_lag: 0.17               # s      - how late the wheels' account of acceleration arrives
+    wheel_accel_tau: 0.15         # s      - smoothing of the change of wheel speed (wheel_lag follows from it)
+    accel_trust: 1.5              # m/s2   - the car accelerating about this hard: accelerometer hardly used
+    g_trust: 0.6                  # m/s2   - reading this far from gravity's size: hardly used
+    jump_trust: 0.06              # rad    - reading suddenly this far from the gyro's account: hardly used
+
 scan_filter:
   ros__parameters:
     # LiDAR directions that see the car itself, as start,end pairs in degrees
@@ -135,6 +153,27 @@ rc_teleop:
     rate_hz: 20.0                 # re-send rate when nothing changes (mux drops /teleop after 0.2 s)
     max_rate_hz: 100.0            # most commands per second while the sticks move
     topic: /teleop
+
+oak_terrain:
+  ros__parameters:
+    # The camera with the terrain network (oak_terrain.py + oak_camera.py; godspeed camera:=true
+    # terrain:=true). Replaces the ROS camera driver while it runs; config/oak.yaml is then not used.
+    python: /home/projects/terrain_ai/.venv/bin/python    # the terrain environment (depthai 3.13, depthai_nodes)
+    terrain: true                 # false = depth alone, through the same program
+    model: "luxonis/pp-liteseg:1024x512"                   # as terrain_ai/oak_dashboard.py. First use needs the internet once
+    # Depth: the same picture size and rate config/oak.yaml gave the ROS driver.
+    width: 768
+    height: 432
+    depth_fps: 10.0
+    # oak.yaml's confidence 200 and its two filters are OFF here. Measured on the car on 7 Dec with
+    # this camera library, same scene: 56% of pixels had a reading without them, 16% with all three.
+    # Which of the three costs the readings is not yet known; try them one at a time.
+    confidence: -1                # -1 = the camera library's default; 0-255 to set it
+    speckle_filter: false
+    spatial_filter: false
+    jpeg_quality: 80              # of the colour and overlay pictures
+    frame_id: oak_rgb_camera_optical_frame
+    status_log_s: 60.0            # s between rate lines in the launch terminal (always on /oak/status)
 
 depth_cloud:
   ros__parameters:
