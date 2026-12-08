@@ -4,6 +4,7 @@
 #   wheels   /odom/with_cov ------------------------------+
 #   gyro     /imu/data  (added by the launch file, imu:=true) --+
 #   SLAM     /pose --> slam_pose_relay --> /slam/pose ----+--> ekf_map --> /odometry/map  (map -> odom TF)
+#   (or, with lidar_input:=fit, v49:  /scan_filtered + /odometry/local --> lidar_fit --> /lidar_fit/pose as pose0)
 #   GPS      /fix  --> gps_to_map --> /gps/map_pose ------+
 #            /gps/heading --> gps_to_map --> /gps/map_heading
 #
@@ -26,8 +27,33 @@ slam_pose_relay:
     open_xy_std: 3.0              # m   - SLAM position then hardly counts ...
     open_yaw_std_deg: 30.0        # deg - ... and neither does its heading
     # (min_points, min_sectors and the open_ values are first estimates, not yet tried outdoors)
+    # Only with lidar_input:=both (v49; the launch files switch motion_check on): SLAM also hardly counts while
+    # its position changes differently from what wheels + gyro say the car did.
+    local_in: /odometry/local
+    motion_max_step: 0.3          # m   - from one SLAM position to the next, beyond the car's own motion
+    motion_max_turn_deg: 2.0      # deg - same for its heading
+    motion_window_s: 5.0          # s   - and over this long ...
+    motion_window_turn_deg: 1.5   # deg - ... its heading may not wander further than this from the gyro's
+    # (on plaza2, 7 Dec, this holds SLAM back for 41 % of its positions; not tried indoors yet)
     settle_s: 3.0                 # s   - when the LiDAR sees enough again, come down from the open_ values
                                   #       to the trusted ones over this long instead of at once (0 = at once)
+
+lidar_fit:
+  ros__parameters:
+    # Only with lidar_input:=fit (v49): localizer2's LiDAR input in place of slam_toolbox's pose.
+    scan_in: /scan_filtered
+    odom_in: /odometry/local      # wheels + gyro: joins the scans of a snapshot without jumps
+    pose_out: /lidar_fit/pose     # -> ekf_map pose0 (the launch files switch it over)
+    map_out: /lidar_fit/map       # the walls as the snapshots placed them (Foxglove preview)
+    every: 4.0                    # m   - a snapshot every this many metres driven ...
+    back: 12.0                    # m   - ... of the last this many metres of scans
+    max_range: 10.0               # m   - LiDAR readings further than this are left out (noisier, sparser)
+    min_score: 0.30               # share of the snapshot that must land on the map, and ...
+    min_distinct: 1.12            # ... that many times better than any other place 1 m or 4 deg away
+    xy_std: 0.10                  # m   - uncertainty given to the filter for a fitted position
+    yaw_std_deg: 1.0              # deg - and heading
+    map_every_s: 5.0              # s   - /lidar_fit/map is sent this often
+    # (all as tried on plaza2, 7 Dec, streamed: 110 of 142 snapshots fitted, 0.2 s each here, about 0.7 s on the Pi)
 
 gps_to_map:
   ros__parameters:

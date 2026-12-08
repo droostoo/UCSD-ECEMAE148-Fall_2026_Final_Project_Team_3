@@ -180,6 +180,7 @@ terrain_map:
     # Terrain classes painted onto the map (terrain_map.py; with camera:=true terrain:=true).
     map_frame: map                # needs localizer2:=true; otherwise ...
     fallback_frame: odom          # ... kept here, which drifts slowly
+    frame_wait_s: 15.0            # s to wait for the map frame before settling for the fallback
     size_m: 100.0                 # the layer covers this many metres each way, centred where the car started
     cell: 0.10                    # m
     min_range: 0.45               # m   - nearest ground the camera sees
@@ -210,8 +211,11 @@ obstacle_grid:
     info_topic: /oak/stereo/camera_info
     grid_topic: /camera/obstacle_grid
     points_topic: /camera/obstacle_points
+    near_topic: /camera/obstacles_near    # v56: the voted obstacle cells within near_reach of the car, sent with every picture used
+    near_reach: 5.0               # m     (the navigator listens to this; the whole grid goes out once a second)
     grid_frame: map               # needs localizer2:=true (or the outdoor filter); otherwise ...
     fallback_frame: odom          # ... the grid is kept here, which drifts slowly
+    frame_wait_s: 15.0            # s to wait for the map frame before settling for the fallback
     decimation: 4                 # every 4th pixel each way
     max_rate_hz: 5.0              # depth frames used per second at most
     size_m: 100.0                 # the grid covers this many metres each way, centred where the car started
@@ -224,8 +228,18 @@ obstacle_grid:
     drop_depth: 0.15              # m   - further below the ground than this is ignored
     min_points: 3                 # points in a cell before one frame counts as a vote
     hit: 0.7                      # vote for an obstacle
-    miss: 0.35                    # vote against (ground seen there, or seen past it)
+    miss: 0.35                    # vote against when ground is seen there
+    through_miss: 0.12            # vote against when the camera sees PAST the cell (was 0.35, the same as miss) ...
+    clear_margin: 1.0             # m - ... and only when it sees at least this far past it (was 0.3)
+    # (v55, from plaza5's 1024 depth pictures replayed: foliage and railings are partly seen through, and
+    #  that voted them away again. Obstacles marked 21.8 -> 37.8 m2; LiDAR walls in view that have a depth
+    #  obstacle beside them 52 -> 64 %; obstacles on open floor 0.33 -> 0.80 m2.)
     occupied_at: 1.5              # votes needed: 3 frames in a row
+    ground_bias_deg: -1.2         # deg - how the flat floor under the car reads against the camera mount (40 real
+                                  #       pictures, 7 Dec: -0.8 to -2.0). Taken out before a slope is called a ramp.
+    profile: true                 # also judge ramps, steps, stairs and drops (terrain_profile.py) ->
+    profile_topic: /camera/profile_grid       # ... this layer (coding in depth_terrain.py). Simulated depth only so far
+    base_frame: base_link
     # (all first estimates: tried on simulated scenes, not yet on the car)
 
 ekf_local:

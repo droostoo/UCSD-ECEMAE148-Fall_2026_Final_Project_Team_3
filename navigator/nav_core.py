@@ -82,8 +82,16 @@ class Map:
     def at(self, field, xy):
         """Value of a field at points in metres (between-cell values blended)."""
         xy = np.atleast_2d(xy)
-        return ndimage.map_coordinates(field, [xy[:, 0] / self.cell - 0.5, xy[:, 1] / self.cell - 0.5],
-                                       order=1, mode='nearest')
+        # blended by hand (v67): the same values as scipy's map_coordinates(order=1, mode='nearest'), at a third
+        # of the time for the few points asked for at once here, and it is asked tens of thousands of times
+        nx, ny = field.shape
+        x = np.clip(xy[:, 0] / self.cell - 0.5, 0.0, nx - 1.0)
+        y = np.clip(xy[:, 1] / self.cell - 0.5, 0.0, ny - 1.0)
+        i = np.minimum(x.astype(np.intp), nx - 2)
+        j = np.minimum(y.astype(np.intp), ny - 2)
+        fx, fy = x - i, y - j
+        return ((field[i, j] * (1 - fx) + field[i + 1, j] * fx) * (1 - fy) +
+                (field[i, j + 1] * (1 - fx) + field[i + 1, j + 1] * fx) * fy)
 
     def clearance(self, xy):
         """Metres between the car's edge and the nearest blocked cell (negative = touching)."""
@@ -169,14 +177,14 @@ def corridor(m, p, margin, reach, ground, step=0.05):
     return normal, -out[1], out[0]
 
 
-def widen(m, pts, wide=1.0, margin=0.15, ds=0.5, rounds=8, reach=1.0, window=120):
+def widen(m, pts, wide=1.0, margin=0.15, ds=0.5, rounds=8, reach=1.0, window=120, pre=None):
     """Move the route sideways inside the free space to make its turns as gentle as possible.
     wide = 1: least total curvature (the racing line: outside, inside, outside).
     wide = 0: shortest line that keeps `margin` from everything.
     Each round solves bounded least-squares problems: the bend at every point is a straight-line
     function of how far each point is moved along its normal. Long routes are done in overlapping
     stretches of `window` points, so the work grows with the length and no faster."""
-    p = presmooth(m, pts, ds, margin + 0.1)
+    p = presmooth(m, pts, ds, margin + 0.1) if pre is None else pre.copy()   # pre: that, done once per margin (v67)
     ref_u, ref_ground = np.linspace(0, 1, len(p)), m.at(m.speed_under_car, p)   # the ground the route chose, start to goal
     w_bend, w_len = (1.0, 0.002) if wide >= 1.0 else ((1.0, 0.25) if wide > 0.0 else (0.10, 1.0))
     wb, wl = math.sqrt(w_bend) / ds ** 2, math.sqrt(w_len) / ds
@@ -186,6 +194,7 @@ def widen(m, pts, wide=1.0, margin=0.15, ds=0.5, rounds=8, reach=1.0, window=120
             break
         normal, lo, hi = corridor(m, p, margin, reach, np.interp(np.linspace(0, 1, n), ref_u, ref_ground))
         p = p.copy()
+        biggest = 0.0
         starts = range(0 if rnd % 2 == 0 else -(window // 2), n - 1, window - 20) if n > window + 2 else [0]
         for i0 in starts:
             i0, i1 = max(i0, 0), min(i0 + window, n - 1)    # p[i0] and p[i1] stay; the points between may move
@@ -216,7 +225,10 @@ def widen(m, pts, wide=1.0, margin=0.15, ds=0.5, rounds=8, reach=1.0, window=120
                               tol=1e-6, max_iter=40, lsq_solver='exact').x
             p[var] += move[:, None] * normal[var]
             lo[var], hi[var] = lo[var] - move, hi[var] - move
+            biggest = max(biggest, float(np.abs(move).max()) if len(move) else 0.0)
         p = resample(p, ds)
+        if biggest < 0.005 and rnd >= 1:                    # settled to half a centimetre: further rounds change nothing (v67)
+            break
     return p
 
 
@@ -235,7 +247,10 @@ def presmooth(m, pts, ds, safe, iterations=200):
         bad = ((m.clearance(new) < np.minimum(m.clearance(p), safe) - 1e-3) |
                (m.at(m.speed_route, new) < 0.98 * m.at(m.speed_route, p)))
         new[bad] = p[bad]
+        still = float(np.abs(new - p).max()) < 0.0005       # settled to half a millimetre (v67)
         p = new
+        if still:
+            break
     return resample(p, ds)
 
 
@@ -244,6 +259,12 @@ def spline(pts, ds=0.1):
     seg = np.hypot(*np.diff(pts, axis=0).T)
     keep = np.concatenate([[True], seg > 1e-6])
     pts = pts[keep]
+    if len(pts) < 2:
+        raise ValueError('a route needs two different points')
+    if len(pts) < 6:                                        # v61: a short route (under ~1.5 m) has too few points for a
+        s0 = np.concatenate([[0], np.cumsum(np.hypot(*np.diff(pts, axis=0).T))])     # cubic spline: put more on its line
+        u0 = np.linspace(0, s0[-1], 6)
+        pts = np.column_stack([np.interp(u0, s0, pts[:, 0]), np.interp(u0, s0, pts[:, 1])])
     tck, u = splprep([pts[:, 0], pts[:, 1]], s=2e-4 * len(pts), k=3)
     fine = np.linspace(0, 1, max(50, len(pts) * 8))
     x, y = splev(fine, tck)
@@ -296,10 +317,16 @@ def plan(m, start, goal, widths=(0.0, 0.5, 1.0), margins=(0.15, 0.4, 0.7), raw=N
     if raw is None:
         return None, []
     plans = []
+    pre = {}                                                # the smoothed route depends on the margin only, not the width
     for w in widths:
         found = []
         for margin in margins:
-            xy, s, curv = spline(widen(m, raw, w, margin))
+            try:
+                if margin not in pre:
+                    pre[margin] = presmooth(m, raw, 0.5, margin + 0.1)
+                xy, s, curv = spline(widen(m, raw, w, margin, pre=pre[margin]))
+            except (ValueError, TypeError):                 # one widening that cannot be smoothed does not sink the rest
+                continue
             c = m.clearance(xy)
             if c.min() < 0.05:
                 continue
@@ -442,3 +469,87 @@ def drive(m, plan, things=(), dt=0.02, control_hz=25, timeout=180.0, seed=0, noi
     trace = np.array(trace)
     return {'time': t, 'finished': t < timeout, 'off_path': off, 'clearance': clear, 'top': float(trace[:, 3].max()),
             'side_accel': side, 'stopped_for': stopped_for, 'closest_thing': closest, 'trace': trace}
+
+
+# ------------------------------------------------------------------ what is in front of the car now   (new in fusion v56)
+def dense(points, cell=0.15, need=3, reach=15.0):
+    """Keep only points that have company: at least `need` points in their cell of `cell` metres and
+    the eight cells around it. A lone depth speck then stops nobody; a box, a leg or a kerb gives many."""
+    points = np.asarray(points, float).reshape(-1, 2)
+    if len(points) < need:
+        return points[:0]
+    points = points[np.abs(points - np.median(points, axis=0)).max(axis=1) < reach]      # one wild point must not make a huge table
+    key = np.floor(points / cell).astype(np.int64)
+    key -= key.min(axis=0)
+    count = np.zeros(key.max(axis=0) + 1, np.int32)
+    np.add.at(count, (key[:, 0], key[:, 1]), 1)
+    around = ndimage.uniform_filter(count.astype(float), size=3, mode='constant') * 9.0
+    return points[around[key[:, 0], key[:, 1]] > need - 0.5]
+
+
+def ring(centres, radius=0.5, n=10):
+    """Each centre (a person) -> itself plus n points on a circle around it: room kept from people."""
+    centres = np.asarray(centres, float).reshape(-1, 2)
+    if not len(centres):
+        return centres
+    a = np.arange(n) * 2 * math.pi / n
+    around = centres[:, None, :] + radius * np.stack([np.cos(a), np.sin(a)], axis=1)[None]
+    return np.vstack([centres, around.reshape(-1, 2)])
+
+
+def heading_off(xy, x, y, yaw, ahead=1.0):
+    """Radians between the way the car faces and the way the path leaves the car (0 = straight on)."""
+    xy = np.asarray(xy, float)
+    d = np.hypot(xy[:, 0] - x, xy[:, 1] - y)
+    i = int(np.argmin(d))
+    s = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(xy[i:], axis=0).T))])
+    j = i + int(np.searchsorted(s, ahead))
+    j = min(j, len(xy) - 1)
+    if j == i:
+        return 0.0
+    a = math.atan2(xy[j, 1] - y, xy[j, 0] - x) - yaw
+    return abs(math.atan2(math.sin(a), math.cos(a)))
+
+
+def with_obstacles(m, points, here, room=0.25, reach=10.0):
+    """A copy of the map with what the sensors see now blocked as well (for planning a way round).
+    Points on the car itself (within its radius) and beyond `reach` metres are left out."""
+    points = np.asarray(points, float).reshape(-1, 2)
+    speed = m.speed.copy()
+    if len(points):
+        d = np.hypot(points[:, 0] - here[0], points[:, 1] - here[1])
+        points = points[(d > m.car.radius) & (d < reach)]
+    if len(points):
+        mark = np.zeros(speed.shape, bool)
+        ij = np.floor(points / m.cell).astype(int)
+        ok = (ij[:, 0] >= 0) & (ij[:, 1] >= 0) & (ij[:, 0] < speed.shape[0]) & (ij[:, 1] < speed.shape[1])
+        mark[ij[ok, 0], ij[ok, 1]] = True
+        k = max(1, int(round(room / m.cell)))
+        yy, xx = np.ogrid[-k:k + 1, -k:k + 1]
+        speed[ndimage.binary_dilation(mark, structure=(xx * xx + yy * yy) <= k * k)] = 0.0
+    return Map(speed, m.cell, m.car)
+
+
+def plan_along(m, pts, name='nav2', ds=0.25, slack=0.05):
+    """A finished route from elsewhere (Nav2's planner: it already keeps the turning circle and the start
+    heading) -> Plan, kept where it is: only smoothed and given speeds. None if it touches something."""
+    pts = np.asarray(pts, float).reshape(-1, 2)
+    if len(pts) < 2:
+        return None
+    s = np.concatenate([[0], np.cumsum(np.hypot(*np.diff(pts, axis=0).T))])
+    if s[-1] < 0.3:
+        return None
+    u = np.arange(0.0, s[-1], ds)
+    if s[-1] - u[-1] > 1e-3:
+        u = np.append(u, s[-1])
+    pts = np.column_stack([np.interp(u, s, pts[:, 0]), np.interp(u, s, pts[:, 1])])
+    if len(pts) < 4:
+        pts = np.column_stack([np.interp(np.linspace(0, 1, 4), np.linspace(0, 1, len(pts)), pts[:, i]) for i in (0, 1)])
+    xy, s, curv = spline(pts)
+    c = m.clearance(xy)
+    if c.min() < -slack:                                    # a few cm of slack: Nav2 judges by its own outline of the car
+        return None
+    v, t = speed_plan(m, xy, s, curv)
+    p = Plan(name, xy, s, curv, v, t, c)
+    p.margin = None
+    return p

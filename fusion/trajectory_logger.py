@@ -43,6 +43,7 @@ def main():
     ap.add_argument('--out', required=True)
     ap.add_argument('--idle', type=float, default=5.0, help='s without new data = recording ended')
     ap.add_argument('--start-timeout', type=float, default=90.0)
+    ap.add_argument('--save-map', default='', help='folder: at the end, save the map and its layers there (map_save.py format)')
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
 
@@ -74,11 +75,17 @@ def main():
             qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                              durability=DurabilityPolicy.VOLATILE)
             self.create_subscription(OccupancyGrid, '/map', self.on_map, qos)
+            self.layers = {}
+            if a.save_map:
+                for key, topic in (('terrain', '/terrain/grid'), ('depth', '/camera/obstacle_grid'),
+                                   ('profile', '/camera/profile_grid')):
+                    self.create_subscription(OccupancyGrid, topic, lambda m, k=key: self.layers.__setitem__(k, m), 2)
             self.create_timer(0.1, self.tick)
             self.get_logger().info(f'logging to {a.out}')
 
         def on_map(self, m):
             import cv2
+            self.layers['map'] = m
             cv2.imwrite(os.path.join(a.out, 'map.png'),
                         grid_to_image(m.data, m.info.width, m.info.height, 4))
             self.map_stats = dict(map_stats(m.data), resolution=m.info.resolution,
@@ -118,6 +125,13 @@ def main():
                     f.write(f'{k}: {v}\n')
             self.get_logger().info(
                 f'Recording finished: {self.rows} positions, {self.maps} maps saved in {a.out}')
+            if a.save_map and 'map' in self.layers:
+                import map_save
+                lines = map_save.write(a.save_map, **map_save.layers_from(
+                    self.layers['map'], self.layers.get('terrain'), self.layers.get('depth'), self.layers.get('profile')))
+                print('\n'.join(['', 'MAP SAVED in ' + a.save_map] + ['  ' + l for l in lines]), flush=True)
+            elif a.save_map:
+                print('\nNO MAP SAVED: no /map arrived during the replay.', flush=True)
 
     rclpy.init()
     node = Logger()

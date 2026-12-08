@@ -260,6 +260,7 @@ through the current settings with `python3 replay_all.py --gps`.
 - `startup_guard.py` - the countdown after launching: HANDS OFF until everything is up and the gyro is zeroed
 - `imu_reader.py` - LSM6DSO gyroscope + accelerometer -> `/imu/data`, zeroes the gyro whenever the car is still (`--check` to test without ROS)
 - `terrain_map.py` - with `terrain:=true`: paints the terrain classes onto the map (`/terrain/map_points` coloured, `/terrain/grid` as cost)
+- `map_build.py <recording> <name>` - car not running: builds the LiDAR map and the terrain and depth layers from a recording (settings such as `--loop-search` can be changed per build) and saves them like `map_save.py`
 - `map_save.py <name>` - saves the LiDAR map, terrain layer, combined cost and a picture to `/home/projects/maps/<name>/`
 - `map_play.py <name>` - car not running: publishes a saved map and a pretend car, to try a route planner on it
 - `oak_terrain.py` + `oak_camera.py` - with `camera:=true terrain:=true`: the camera run from the terrain environment (PP-LiteSeg from `terrain_ai`), publishing depth on the usual topics plus `/terrain/labels` and `/terrain/overlay/compressed` (`oak_camera.py --check` looks at the camera without ROS)

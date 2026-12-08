@@ -9,6 +9,8 @@ map_play.py - put a saved map back on the air with no car running.              
 Publishes, as the running car would:
     /map            the LiDAR map
     /terrain/grid   the terrain cost layer (if it was saved)
+    /camera/obstacle_grid   the depth camera's obstacles (if saved)
+    /camera/profile_grid    the depth camera's ramps, steps and drops (if saved; coding in depth_terrain.py)
     TF map -> odom -> base_link    a car standing still at --x --y --yaw-deg (default 0, 0, 0)
 so a route planner (Nav2's planner, navigator_node.py) can be given a goal and plan on the real
 map from a desk. Foxglove shows it like the live car: start the bridge alongside with
@@ -36,6 +38,11 @@ def main():
     ap.add_argument('--y', type=float, default=0.0)
     ap.add_argument('--yaw-deg', type=float, default=0.0)
     ap.add_argument('--no-car', action='store_true')
+    ap.add_argument('--frame', default='map', help='frame of the grids (v71: godspeed_drive uses saved)')
+    ap.add_argument('--cost', action='store_true', help='send the COMBINED COST on /map (LiDAR + terrain + depth, 0..100) '
+                                                        'instead of the LiDAR map: what a Nav2 static layer should plan on')
+    ap.add_argument('--prefix', default='', help='e.g. /saved: publish under /saved/... beside a running car '
+                                                 '(godspeed_drive.launch.py); no pretend car, no check for a running launch')
     a = ap.parse_args()
     folder = os.path.join(a.dir, a.name)
     if not os.path.exists(os.path.join(folder, 'layers.npz')):
@@ -55,7 +62,7 @@ def main():
     node = Node('map_play')
     for _ in range(6):                                     # give the network 3 s to show what is already running
         rclpy.spin_once(node, timeout_sec=0.5)
-    if node.count_publishers('/map') > 0 or node.count_publishers('/odometry/local') > 0:
+    if not a.prefix and (node.count_publishers('/map') > 0 or node.count_publishers('/odometry/local') > 0):
         node.destroy_node()
         rclpy.shutdown()
         sys.exit('Something is already publishing /map or the car\'s position: the car\'s launch is running. '
@@ -64,7 +71,7 @@ def main():
 
     def grid_msg(rows, res, origin):
         g = OccupancyGrid()
-        g.header.stamp, g.header.frame_id = node.get_clock().now().to_msg(), 'map'
+        g.header.stamp, g.header.frame_id = node.get_clock().now().to_msg(), a.frame
         g.info.resolution = float(res)
         g.info.height, g.info.width = rows.shape
         g.info.origin.position.x, g.info.origin.position.y = float(origin[0]), float(origin[1])
@@ -72,15 +79,28 @@ def main():
         g.data = array.array('b', np.ascontiguousarray(rows, np.int8).tobytes())
         return g
 
-    pubs = [(node.create_publisher(OccupancyGrid, '/map', latched), grid_msg(d['lidar'], d['resolution'], d['origin']))]
-    said = 'LiDAR map %d x %d cells' % d['lidar'].shape[::-1]
+    first = d['cost'] if a.cost and 'cost' in d else d['lidar']
+    pubs = [(node.create_publisher(OccupancyGrid, a.prefix + '/map', latched), grid_msg(first, d['resolution'], d['origin']))]
+    said = ('COMBINED COST on /map, %d x %d cells' if first is not d['lidar'] else 'LiDAR map %d x %d cells') % d['lidar'].shape[::-1]
     if d['terrain_raw'].size:
-        pubs.append((node.create_publisher(OccupancyGrid, '/terrain/grid', latched),
+        pubs.append((node.create_publisher(OccupancyGrid, a.prefix + '/terrain/grid', latched),
                      grid_msg(d['terrain_raw'], d['terrain_resolution'], d['terrain_origin'])))
         said += ', terrain layer'
+    if 'depth_raw' in d and d['depth_raw'].size:
+        pubs.append((node.create_publisher(OccupancyGrid, a.prefix + '/camera/obstacle_grid', latched),
+                     grid_msg(d['depth_raw'], d['depth_resolution'], d['depth_origin'])))
+        said += ', depth obstacles'
+    if 'profile_raw' in d and d['profile_raw'].size:
+        pubs.append((node.create_publisher(OccupancyGrid, a.prefix + '/camera/profile_grid', latched),
+                     grid_msg(d['profile_raw'], d['profile_resolution'], d['profile_origin'])))
+        said += ', slopes and drops'
     for pub, msg in pubs:
         pub.publish(msg)
-    if not a.no_car:
+    if a.prefix and 'cost' in d:                           # the combined cost, for a planner
+        pubs.append((node.create_publisher(OccupancyGrid, a.prefix + '/cost', latched), grid_msg(d['cost'], d['resolution'], d['origin'])))
+        pubs[-1][0].publish(pubs[-1][1])
+        said += ', combined cost'
+    if not a.no_car and not a.prefix:
         tf = StaticTransformBroadcaster(node)
         out = []
         for parent, child, x, y, yaw in (('map', 'odom', 0.0, 0.0, 0.0),
@@ -92,7 +112,7 @@ def main():
             out.append(t)
         tf.sendTransform(out)
         said += '; a car standing at x %.2f, y %.2f, facing %.0f deg' % (a.x, a.y, a.yaw_deg)
-    print('Playing %s: %s. Ctrl-C to stop.' % (a.name, said))
+    print('Playing %s: %s. Ctrl-C to stop.' % (a.name, said), flush=True)
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:

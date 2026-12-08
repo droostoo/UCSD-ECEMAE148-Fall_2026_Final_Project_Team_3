@@ -39,6 +39,11 @@ Switches (name:=true or name:=false):
     localizer2  false  localizer 2 (filter 2): build a LiDAR map with slam_toolbox and keep
                        the car's position on it (SLAM + wheels + gyro, + GPS when usable).
                        The old name mapping:=true still works
+    lidar_input slam   with localizer2: the map filter's LiDAR input. slam = slam_toolbox's pose (as
+                       before). fit = 12 m LiDAR snapshots fitted onto the map so far (lidar_fit.py, v49).
+                       both = each where it is strong: slam_toolbox while the LiDAR sees plenty and it moves
+                       as wheels + gyro say, the fitted snapshots whenever one fits clearly.
+                       (fit and both are not yet driven: replay a recording with them first)
     map_filter  true   with localizer2: run filter 2. false = slam_toolbox alone sets the
                        position on the map, as up to v33
     camera      true   OAK-D Lite: colour, depth and a light 3D point cloud
@@ -173,6 +178,8 @@ def generate_launch_description():
         DeclareLaunchArgument('localizer2', default_value='false'),
         DeclareLaunchArgument('mapping', default_value='false'),     # old name for localizer2
         DeclareLaunchArgument('map_filter', default_value='true'),
+        DeclareLaunchArgument('lidar_input', default_value='slam'),   # v49: slam | fit | both (localizer2's LiDAR input)
+        DeclareLaunchArgument('saved_map', default_value=''),         # v51: a saved map to fit onto (godspeed_drive.launch.py)
         DeclareLaunchArgument('camera', default_value='true'),
         DeclareLaunchArgument('camera_grid', default_value='false'),
         DeclareLaunchArgument('terrain', default_value='false'),
@@ -180,6 +187,7 @@ def generate_launch_description():
         DeclareLaunchArgument('teleop', default_value='false'),
         DeclareLaunchArgument('floor_filter', default_value='false'),
         DeclareLaunchArgument('countdown', default_value='true'),
+        DeclareLaunchArgument('rc_yield', default_value='false'),     # v69: rc_teleop lets /drive through (godspeed_drive drive:=true)
 
         # --- startup countdown: HANDS OFF until everything started here is up ---
         ExecuteProcess(
@@ -190,7 +198,11 @@ def generate_launch_description():
                  '-p', ['wait_imu:=', imu],
                  '-p', ['wait_localizer2:=', PythonExpression(
                      ["'true' if '", lidar, "' == 'true' and '", localizer2, "' == 'true' else 'false'"])],
-                 '-p', ['wait_camera:=', camera]],
+                 '-p', ['wait_camera:=', camera],
+                 # v65: on a saved map slam_toolbox is off, so localizer 2 is up when the map filter publishes
+                 '-p', ['localizer2_topic:=', PythonExpression(
+                     ["'/odometry/map' if '", LaunchConfiguration('saved_map'), "' != '' and '",
+                      LaunchConfiguration('lidar_input'), "' == 'fit' else '/map'"])]],
             output='screen', name='startup_guard',
             condition=IfCondition(countdown)),
 
@@ -204,7 +216,8 @@ def generate_launch_description():
         ExecuteProcess(
             cmd=['python3', RC_TELEOP, '--ros-args',
                  '-r', '__node:=rc_teleop', '--params-file', CONFIG,
-                 '-p', ['hold_until_ready:=', countdown]],
+                 '-p', ['hold_until_ready:=', countdown],
+                 '-p', ['yield_to_autonomy:=', LaunchConfiguration('rc_yield')]],
             output='screen', name='rc_teleop',
             condition=IfCondition(teleop)),
 
@@ -236,7 +249,8 @@ def generate_launch_description():
         # --- localizer 2: LiDAR map (slam_toolbox) + filter 2 (+ GPS by itself) ---
         isolated(
             os.path.join(HERE, 'localizer2.launch.py'),
-            {'map_filter': map_filter, 'imu': imu, 'gps': gps, 'global_ekf': global_ekf},
+            {'map_filter': map_filter, 'imu': imu, 'gps': gps, 'global_ekf': global_ekf,
+             'lidar_input': LaunchConfiguration('lidar_input'), 'saved_map': LaunchConfiguration('saved_map')},
             both(lidar, localizer2)),
 
         # --- OAK-D Lite: colour + depth (/oak/...), and a light point cloud ---

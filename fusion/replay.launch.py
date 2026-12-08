@@ -29,7 +29,7 @@ Arguments:
     imu             false       true = take the turn rate from the recorded gyroscope
                                 (/imu/data), as godspeed imu:=true does. The recording must
                                 have been made with imu:=true
-    slam_profile    default     default | tuned | tight | loose
+    slam_profile    default     default | tuned | tight | loose | gyro
                                   How strongly slam_toolbox's scan matching is held to the
                                   heading it is given (from the wheels, or the gyroscope with
                                   imu:=true). tight and loose move the two settings that
@@ -39,8 +39,31 @@ Arguments:
     yaw_rate_scale  1.0         multiply the wheels' turn rate (experiment; 1.0 = as on the car)
     yaw_trim_per_m  0.0         wheel model: turn added per metre driven, rad/m (fit_wheels.py)
     speed_scale     1.0         wheel model: multiply the wheels' speed (fit_wheels.py)
+    loop_search     (empty)     slam_toolbox's loop_search_maximum_distance in metres for this
+                                replay only (config/slam.yaml has 3.0: how far from where it
+                                thinks it is SLAM looks for a place it has been before. On a
+                                loop of 100 m or more the drift can be larger than that, and
+                                the two ends of the loop are then never joined)
+    loop_window     (empty)     slam_toolbox's loop_search_space_dimension in metres for this
+                                replay only (config/slam.yaml has 8.0 = 4 m to each side: how far
+                                it slides the new scan over the old ones when it tries to join a
+                                loop. A drift larger than half this cannot be joined, however
+                                far loop_search looks)
+    lidar_input     slam        setup:=slam_ekf: the map filter's LiDAR input. slam = slam_toolbox's pose,
+                                fit = lidar_fit.py (12 m snapshots fitted onto the map so far, v49),
+                                both = both, slam_toolbox's held back while it disagrees with wheels + gyro
+    gps             auto        auto = GPS joins the map filter if the recording holds /fix;
+                                false = leave GPS out, so every layer is placed by SLAM + wheels
+                                + gyro only and lines up with the LiDAR map
+    layers          false       true = also rebuild the camera layers from the recording: plays
+                                /terrain/labels and the depth pictures (those the recording
+                                holds) through terrain_map.py and obstacle_grid.py
+    save_as         (empty)     a name: when the recording ends, save the map with all its layers
+                                to /home/projects/maps/<save_as>/ (as map_save.py does)
     name            run         results go to /home/projects/replays/<name>/
-    rate            1.0         playback speed. Keep 1.0: faster makes slam_toolbox drop scans
+    rate            1.0         playback speed. Faster is an experiment: slam_toolbox takes the
+                                newest scan when it is free, so it uses fewer scans if the Pi
+                                cannot keep up (map_build.py --rate)
     foxglove        true        view-only Foxglove bridge on port 8765
 
 Results: /home/projects/replays/<name>/trajectory.csv, map.png, settings.txt.
@@ -66,6 +89,10 @@ REPLAY_CONFIG = os.path.join(HERE, 'config', 'map_filter.yaml')
 SLAM_CONFIG = os.path.join(HERE, 'config', 'slam.yaml')
 OUT_ROOT = '/home/projects/replays'
 PLAY_TOPICS = ['/scan', '/odom', '/tf_static']
+# the camera layers (layers:=true): what each needs from the recording, and the program that rebuilds it
+LAYER_TOPICS = {'terrain_map.py': ['/terrain/labels', '/terrain/camera_info'],
+                'obstacle_grid.py': ['/oak/stereo/image_raw', '/oak/stereo/camera_info']}
+MAPS_ROOT = '/home/projects/maps'
 GPS_PLAY_TOPICS = ['/fix', '/vel', '/odom', '/tf_static']
 GPS_RECORD_TOPICS = ['/fix', '/vel', '/gps/heading', '/gps/fix_cov', '/gps/filtered',
                      '/odometry/gps', '/odometry/global', '/odometry/local']
@@ -91,6 +118,18 @@ SLAM_PROFILES = {
     'loose': {
         'angle_variance_penalty': 4.0,
         'minimum_angle_penalty': 0.95,
+    },
+    # v46, from plaza2 (7 Dec): wheels + gyro alone drew both laps of the plaza parallel, while
+    # SLAM's heading jumped 3 to 8 deg from one scan to the next (250 times in 770 s), wandered up
+    # to 35 deg from the gyro, and ended 22 deg off: the outer walls came out twice, turned.
+    # Scan matching is free to turn a scan 20 deg either way from the heading it is given, at
+    # almost no cost. This profile lets it turn 3 deg at most, in 0.5 deg steps, and marks a
+    # match down the further it turns. Needs imu:=true (the given heading must be the gyro's).
+    'gyro': {
+        'coarse_search_angle_offset': 0.0524,    # rad = 3 deg either way (was 0.349 = 20 deg)
+        'coarse_angle_resolution': 0.00873,      # rad = 0.5 deg steps (was 2 deg)
+        'fine_search_angle_offset': 0.00175,     # rad = 0.1 deg steps in the final pass (was 0.2)
+        'angle_variance_penalty': 0.05,          # was 1.0; smaller holds closer (see above)
     },
 }
 
@@ -128,7 +167,7 @@ def static_tf(child, mount):
         parameters=[{'use_sim_time': True}])
 
 
-def slam_params_file(profile, publish_tf, name):
+def slam_params_file(profile, publish_tf, name, loop_search='', loop_window=''):
     """config/slam.yaml with the profile's changes -> a temporary params file."""
     if profile not in SLAM_PROFILES:
         raise RuntimeError(f'slam_profile must be one of {sorted(SLAM_PROFILES)}, not "{profile}"')
@@ -136,6 +175,10 @@ def slam_params_file(profile, publish_tf, name):
         cfg = yaml.safe_load(f)
     params = cfg['slam_toolbox']['ros__parameters']
     params.update(SLAM_PROFILES[profile])
+    if loop_search:
+        params['loop_search_maximum_distance'] = float(loop_search)
+    if loop_window:
+        params['loop_search_space_dimension'] = float(loop_window)
     if not publish_tf:
         params['transform_publish_period'] = 0.0   # 0 = slam_toolbox does not publish map -> odom
     path = f'/tmp/slam_replay_{name}.yaml'
@@ -148,6 +191,25 @@ def setup_actions(context):
     cfg = {k: LaunchConfiguration(k).perform(context) for k in
            ('bag', 'setup', 'slam_profile', 'floor_filter', 'yaw_rate_scale',
             'yaw_trim_per_m', 'speed_scale', 'wheel_model', 'imu', 'name', 'rate')}
+    def opt(key, default):                             # arguments added in v42
+        try:
+            return LaunchConfiguration(key).perform(context)
+        except Exception:
+            return default
+    cfg.update(loop_search=opt('loop_search', ''), gps=opt('gps', 'auto'), layers=opt('layers', 'false'),
+               save_as=opt('save_as', ''), loop_window=opt('loop_window', ''), lidar_input=opt('lidar_input', 'slam'))
+    if cfg['lidar_input'] not in ('slam', 'fit', 'both'):
+        raise RuntimeError('lidar_input must be slam, fit or both, not "%s"' % cfg['lidar_input'])
+    both = importlib.util.spec_from_file_location('team3_localizer2', os.path.join(HERE, 'localizer2.launch.py'))
+    l2 = importlib.util.module_from_spec(both)
+    both.loader.exec_module(l2)
+    lidar_extra = {'pose0': '/lidar_fit/pose'} if cfg['lidar_input'] == 'fit' else (dict(l2.BOTH) if cfg['lidar_input'] == 'both' else {})
+    if cfg['loop_search']:
+        float(cfg['loop_search'])
+    if cfg['loop_window'] and not 1.0 <= float(cfg['loop_window']) <= 40.0:
+        raise RuntimeError('loop_window must be between 1 and 40 m')
+    if cfg['save_as'] and not cfg['save_as'].replace('_', '').replace('-', '').isalnum():
+        raise RuntimeError('save_as may hold letters, digits, - and _ only')
     setup = cfg['setup']
     if setup not in ('wheels', 'slam', 'slam_ekf', 'gps'):
         raise RuntimeError(f'setup must be wheels, slam, slam_ekf or gps, not "{setup}"')
@@ -165,7 +227,7 @@ def setup_actions(context):
     local_extra = dict(fusion.EKF_LOCAL_IMU) if use_imu else {}
     global_extra = dict(fusion.EKF_GLOBAL_IMU) if use_imu else {}
     imu_play = [fusion.IMU_TOPIC] if use_imu else []
-    map_gps = setup == 'slam_ekf' and bag_has_topic(cfg['bag'], '/fix')
+    map_gps = setup == 'slam_ekf' and cfg['gps'] != 'false' and bag_has_topic(cfg['bag'], '/fix')
     if map_gps:
         imu_play += ['/fix', '/vel']
     float(cfg['yaw_rate_scale'])   # fail early on a typo
@@ -178,6 +240,24 @@ def setup_actions(context):
         f.write(''.join(f'{k}: {v}\n' for k, v in cfg.items()))
 
     mounts = fusion.SENSOR_MOUNTS
+    # the camera layers, rebuilt by the same programs that make them on the car
+    layer_play, layer_actions = [], []
+    if cfg['layers'] == 'true' and setup in ('slam', 'slam_ekf'):
+        for program, topics in LAYER_TOPICS.items():
+            if not all(bag_has_topic(cfg['bag'], t) for t in topics):
+                continue
+            layer_play += topics
+            layer_actions.append(ExecuteProcess(
+                cmd=['python3', os.path.join(HERE, program), '--ros-args',
+                     '-r', '__node:=' + program[:-3], '--params-file', CONFIG, '-p', 'use_sim_time:=true'],
+                output='screen', name=program[:-3]))
+        if layer_actions:                                  # where the camera sits, whatever the recording holds
+            layer_actions += [
+                static_tf('oak', mounts['camera']),
+                Node(package='tf2_ros', executable='static_transform_publisher', name='tf_oak_to_picture',
+                     arguments=['--frame-id', 'oak', '--child-frame-id', 'oak_rgb_camera_optical_frame',
+                                '--roll', '-1.5707963267948966', '--pitch', '0', '--yaw', '-1.5707963267948966'],
+                     parameters=[{'use_sim_time': True}])]
     actions = [
         # sensor positions. The recording's /tf_static is played as well; these two
         # make sure the LiDAR's position is there whatever the recording holds.
@@ -204,16 +284,17 @@ def setup_actions(context):
 
         # records where each setup thinks the car is; ends the launch when the recording ends
         ExecuteProcess(
-            cmd=['python3', os.path.join(HERE, 'trajectory_logger.py'), '--out', out_dir],
+            cmd=['python3', os.path.join(HERE, 'trajectory_logger.py'), '--out', out_dir]
+                + (['--save-map', os.path.join(MAPS_ROOT, cfg['save_as'])] if cfg['save_as'] else []),
             output='screen', name='trajectory_logger', on_exit=Shutdown()),
 
         # the recording. --delay gives the programs above time to start.
         ExecuteProcess(
             cmd=['ros2', 'bag', 'play', cfg['bag'], '--clock', '100', '--delay', '8',
                  '--rate', cfg['rate'], '--topics']
-                + (GPS_PLAY_TOPICS if setup == 'gps' else PLAY_TOPICS) + imu_play,
+                + (GPS_PLAY_TOPICS if setup == 'gps' else PLAY_TOPICS) + imu_play + layer_play,
             output='screen', name='bag_play'),
-    ]
+    ] + layer_actions
     if use_imu:
         # where the IMU sits (the recording's /tf_static has it too if it was made with v31 or later)
         actions.append(static_tf('imu_link', mounts['imu']))
@@ -249,7 +330,7 @@ def setup_actions(context):
         ]
 
     if setup in ('slam', 'slam_ekf'):
-        params = slam_params_file(cfg['slam_profile'], setup == 'slam', cfg['name'])
+        params = slam_params_file(cfg['slam_profile'], setup == 'slam', cfg['name'], cfg['loop_search'], cfg['loop_window'])
         actions.append(IncludeLaunchDescription(
             PythonLaunchDescriptionSource(os.path.join(
                 get_package_share_directory('slam_toolbox'), 'launch', 'online_async_launch.py')),
@@ -261,13 +342,18 @@ def setup_actions(context):
             ExecuteProcess(
                 cmd=['python3', os.path.join(HERE, 'slam_pose_relay.py'), '--ros-args',
                      '-r', '__node:=slam_pose_relay', '--params-file', REPLAY_CONFIG,
-                     '-p', 'use_sim_time:=true'],
+                     '-p', 'use_sim_time:=true'] + (['-p', 'motion_check:=true'] if cfg['lidar_input'] == 'both' else []),
                 output='screen', name='slam_pose_relay'),
             # the map filter: SLAM position + wheel speeds -> map -> odom
             # (with imu:=true it also takes the turn rate from the gyroscope)
             Node(package='robot_localization', executable='ekf_node', name='ekf_map',
-                 output='screen', parameters=[REPLAY_CONFIG, dict(global_extra, use_sim_time=True)],
+                 output='screen', parameters=[REPLAY_CONFIG, dict(global_extra, use_sim_time=True,
+                                                                   **lidar_extra)],
                  remappings=[('odometry/filtered', '/odometry/map')]),
+        ] + ([ExecuteProcess(
+                cmd=['python3', os.path.join(HERE, 'lidar_fit.py'), '--ros-args',
+                     '-r', '__node:=lidar_fit', '--params-file', REPLAY_CONFIG, '-p', 'use_sim_time:=true'],
+                output='screen', name='lidar_fit')] if cfg['lidar_input'] in ('fit', 'both') else []) + [
             # GPS joins by itself when usable (nothing arrives if the recording has no /fix)
             ExecuteProcess(
                 cmd=['python3', os.path.join(HERE, 'gps_to_map.py'), '--ros-args',
@@ -291,6 +377,12 @@ def generate_launch_description():
         DeclareLaunchArgument('imu', default_value='false'),
         DeclareLaunchArgument('name', default_value='run'),
         DeclareLaunchArgument('rate', default_value='1.0'),
+        DeclareLaunchArgument('loop_search', default_value=''),
+        DeclareLaunchArgument('loop_window', default_value=''),
+        DeclareLaunchArgument('lidar_input', default_value='slam'),
+        DeclareLaunchArgument('gps', default_value='auto'),
+        DeclareLaunchArgument('layers', default_value='false'),
+        DeclareLaunchArgument('save_as', default_value=''),
         DeclareLaunchArgument('foxglove', default_value='true'),
         OpaqueFunction(function=setup_actions),
         Node(package='foxglove_bridge', executable='foxglove_bridge', name='foxglove_bridge',

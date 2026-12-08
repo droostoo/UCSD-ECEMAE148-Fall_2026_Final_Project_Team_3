@@ -1,0 +1,75 @@
+# Nav2's route planner for godspeed_drive.launch.py planner:=nav2   (v58)
+# Only the planner runs (planner_server + its map + a lifecycle manager), in the namespace /godspeed so
+# it cannot clash with a teammate's Nav2. Our navigator asks it for the route and drives it.
+# ESTIMATES, check on the car: the footprint (where base_link sits on the body).
+/godspeed/planner_server:
+  ros__parameters:
+    expected_planner_frequency: 1.0
+    planner_plugins: ["GridBased"]
+    GridBased:
+      plugin: "nav2_smac_planner::SmacPlannerHybrid"   # Hybrid A*: plans with the car's turning circle
+      downsample_costmap: false
+      tolerance: 0.5                    # m - may stop this short of the goal if the goal itself is blocked
+      allow_unknown: false              # never plan through cells the map has not seen
+      max_iterations: 1000000
+      max_on_approach_iterations: 1000
+      max_planning_time: 4.0            # s
+      motion_model_for_search: "DUBIN"  # forward only: our follower cannot drive backwards
+      angle_quantization_bins: 72
+      analytic_expansion_ratio: 3.5
+      analytic_expansion_max_length: 3.0
+      analytic_expansion_max_cost: 200.0
+      analytic_expansion_max_cost_override: false
+      minimum_turning_radius: 0.80      # m - the car turns 0.72 m at full lock (0.317 m wheelbase, 0.415 rad); a little spare
+      reverse_penalty: 2.0
+      change_penalty: 0.0
+      non_straight_penalty: 1.2
+      cost_penalty: 2.0                 # how much it avoids costly ground (grass, ramps) against distance
+      retrospective_penalty: 0.015
+      lookup_table_size: 20.0
+      cache_obstacle_heuristic: false
+      debug_visualizations: false
+      use_quadratic_cost_penalty: false
+      downsample_obstacle_heuristic: true
+      allow_primitive_interpolation: false
+      smooth_path: true
+      smoother:
+        max_iterations: 1000
+        w_smooth: 0.3
+        w_data: 0.2
+        tolerance: 1.0e-10
+        do_refinement: true
+        refinement_num: 2
+
+/godspeed/global_costmap/global_costmap:
+  ros__parameters:
+    update_frequency: 1.0
+    publish_frequency: 0.5
+    global_frame: map
+    initial_transform_timeout: 3600.0   # s (v73): the saved frame only exists once map_align.py has placed the car;
+                                        # at the default 60 s Nav2 gave up starting (8 Dec)
+    robot_base_frame: base_link
+    rolling_window: false
+    resolution: 0.05
+    track_unknown_space: true
+    trinary_costmap: false              # keep the saved map's grades (grass 60, ramps 20-60), not just free / blocked
+    lethal_cost_threshold: 100
+    footprint: "[[0.42, 0.14], [0.42, -0.14], [-0.08, -0.14], [-0.08, 0.14]]"   # 0.50 x 0.28 m, base_link at the rear axle: ESTIMATE
+    footprint_padding: 0.16             # v68: with the 0.14 m half-width = 0.30 m from walls, the room our navigator asks for
+                                        # (at 0.03 Nav2 drew a route our navigator refused: "runs into something", 8 Dec)
+    plugins: ["static_layer", "inflation_layer"]
+    static_layer:
+      plugin: "nav2_costmap_2d::StaticLayer"
+      map_topic: /saved/cost            # the saved map's combined cost (map_play.py --prefix /saved)
+      map_subscribe_transient_local: true
+      subscribe_to_updates: false
+    inflation_layer:
+      plugin: "nav2_costmap_2d::InflationLayer"
+      inflation_radius: 0.9             # v69: must exceed the padded outline's 0.65 m reach (Nav2 said so on the car, 8 Dec)
+      cost_scaling_factor: 4.0
+
+/godspeed/lifecycle_manager_planner:
+  ros__parameters:
+    autostart: true
+    node_names: ["planner_server"]
+    bond_timeout: 0.0

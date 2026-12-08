@@ -25,6 +25,11 @@ Safety rules:
   - The stick is read the moment the Arduino sends a change (no polling delay) and
     published straight away, at most max_rate_hz times a second.
   - If this node itself stops, /teleop goes quiet; the mux drops it after 0.2 s.
+  - yield_to_autonomy (v69, off unless godspeed_drive drive:=true): until v68 this node sent STOP 20 times a
+    second even with the sticks centred, and /teleop outranks /drive, so the navigator could never move the
+    car (8 Dec). With it on, ARMED + throttle centred sends one STOP and then nothing; the navigator's
+    commands pass. Throttle, kill, lost link: sent as always, and the navigator drops its route when it
+    sees any state but ARMED on /rc/state, and stops if /rc/state goes quiet.
 
 STOP is a speed of stop_speed m/s, not 0. The class speed conversion is
 erpm = 4179.23 * speed + 256.33, so 0 m/s would ask the motor for 256 ERPM.
@@ -66,6 +71,11 @@ DEFAULTS = {
     'hold_until_ready': False,
     'ready_topic': '/startup/ready',
     'ready_timeout_s': 90.0,
+    # v69, for the navigator (godspeed_drive.launch.py drive:=true turns it on): while ARMED with the throttle
+    # centred, say NOTHING on /teleop, so that the mux lets /drive through 0.2 s later. Any throttle, the kill
+    # switch, a lost radio link or a missing joystick publish as before and take the car back at once.
+    'yield_to_autonomy': False,
+    'state_topic': '/rc/state',     # the state as text, 20 times a second: the navigator stops without it
 }
 
 JS_EVENT_BUTTON, JS_EVENT_AXIS, JS_EVENT_INIT = 0x01, 0x02, 0x80
@@ -224,7 +234,7 @@ def check_mode(p, seconds=None):
     print()
 
 
-def drive_loop(js, logic, p, publish, log, stop):
+def drive_loop(js, logic, p, publish, log, stop, tell=None):
     """Wait for the Arduino's events and publish as soon as anything changes.
 
     select() sleeps until the joystick has new data, so a stick movement is read the
@@ -237,6 +247,7 @@ def drive_loop(js, logic, p, publish, log, stop):
     heartbeat = 1.0 / p['rate_hz']
     min_gap = 1.0 / p['max_rate_hz']
     last_pub, last_cmd, last_state, pending = -1e9, None, None, False
+    sent_state = None                                  # the state of the last command really sent on /teleop
     while not stop.is_set():
         now = time.monotonic()
         wait = heartbeat - (now - last_pub)
@@ -259,7 +270,12 @@ def drive_loop(js, logic, p, publish, log, stop):
         since = now - last_pub
         if since >= heartbeat or (pending and (since >= min_gap or
                                                (stopping and state != last_state))):
-            publish(speed, angle)
+            # yielding: once ONE stop has gone out in ARMED, stay silent so /drive gets through
+            if not (p.get('yield_to_autonomy') and state == 'ARMED' and sent_state == 'ARMED'):
+                publish(speed, angle)
+                sent_state = state
+            if tell is not None:
+                tell(state)
             last_pub, last_cmd, pending = now, cmd, False
         last_state = state
 
@@ -279,6 +295,12 @@ def ros_main():
             self.logic = TeleopLogic(self.p)
             self.pub = self.create_publisher(AckermannDriveStamped, self.p['topic'], 1)
             self.stop = threading.Event()
+            from std_msgs.msg import String
+            self.String = String
+            self.state_pub = self.create_publisher(String, self.p['state_topic'], 5)
+            if self.p['yield_to_autonomy']:
+                self.get_logger().warning('YIELDING TO THE NAVIGATOR: with the throttle centred and SA on RUN, commands on '
+                                          '/drive move the car. Throttle or KILL takes it back.')
             self.get_logger().info(
                 f'reading {self.p["device"]} -> {self.p["topic"]}: steering axis '
                 f'{self.p["steer_axis"]}, throttle axis {self.p["throttle_axis"]}, kill button '
@@ -296,7 +318,7 @@ def ros_main():
                 self.get_logger().info('Holding the car stopped until the startup countdown says READY.')
             self.thread = threading.Thread(
                 target=drive_loop, daemon=True,
-                args=(self.js, self.logic, self.p, self.send, self.report, self.stop))
+                args=(self.js, self.logic, self.p, self.send, self.report, self.stop, self.tell))
             self.thread.start()
 
         def on_ready(self, msg):
@@ -318,6 +340,9 @@ def ros_main():
             out.drive.speed = float(speed)
             out.drive.steering_angle = float(angle)
             self.pub.publish(out)
+
+        def tell(self, state):
+            self.state_pub.publish(self.String(data=state))
 
         def report(self, state, previous, ok, error):
             if {state, previous} == {'ARMED', 'DRIVING'}:

@@ -86,6 +86,11 @@ class TerrainMap:
     def update(self, labels, k, rot, trans):
         """One labels picture. -> how many cells it voted on."""
         xy, layer = self.project(labels, k, rot, trans)
+        return self.vote(xy, layer, trans)
+
+    def vote(self, xy, layer, trans):
+        """Ground points of one picture on the map (x, y) with their layer numbers -> how many cells it voted on.
+        trans: where the camera (or the car) is; only used to centre the grid on the first picture."""
         if self.origin is None:
             half = self.n * self.cell / 2.0
             self.origin = np.floor(np.array([trans[0] - half, trans[1] - half]) / self.cell) * self.cell
@@ -148,6 +153,7 @@ def cloud_bytes(xy, layer, z):
 
 def main():
     import array
+    import time
 
     import rclpy
     from nav_msgs.msg import OccupancyGrid
@@ -168,6 +174,7 @@ def main():
                           int(p('cost_terrain', 60).value), int(p('cost_vegetation', 100).value)]
             self.z = float(p('draw_height', 0.03).value)
             self.info, self.frame_used, self.told = None, None, set()
+            self.first_try, self.frame_wait = None, float(p('frame_wait_s', 15.0).value)
             self.used = self.skipped = self.late = 0
             self.tf = Buffer()
             self.listener = TransformListener(self.tf, self)
@@ -191,7 +198,14 @@ def main():
 
         def transform(self, source, stamp):
             """-> (frame, rotation, translation, at the picture's own time?) or None."""
-            for frame in ([self.frame_used] if self.frame_used else self.frames):
+            if self.frame_used:
+                frames = [self.frame_used]
+            else:
+                # The layer stays in the frame it starts in, so give the map frame time to appear
+                # (SLAM starts a few seconds after the camera in a replay) before settling for odom.
+                self.first_try = self.first_try or time.monotonic()
+                frames = self.frames if time.monotonic() - self.first_try > self.frame_wait else self.frames[:1]
+            for frame in frames:
                 for exact, when in ((True, Time.from_msg(stamp)), (False, Time())):
                     try:
                         if not self.tf.can_transform(frame, source, when):
