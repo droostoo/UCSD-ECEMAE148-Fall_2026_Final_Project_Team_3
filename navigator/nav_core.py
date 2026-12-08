@@ -288,7 +288,7 @@ def speed_plan(m, xy, s, curv, v_start=0.0, v_end=0.0):
     near, far, v_near = car.wall_near, car.wall_far, car.wall_speed
     wall = np.where(c >= far, car.v_top, v_near + (car.v_top - v_near) * np.clip((c - near) / (far - near), 0, 1))
     limit = np.minimum.reduce([np.full(len(s), car.v_top), ground, grip, wall])
-    limit = np.maximum(limit, 0.3)
+    limit = np.maximum(limit, min(0.3, car.v_top))
     v = limit.copy()
     v[0] = min(v[0], max(v_start, 0.3))
     for i in range(1, len(v)):                             # cannot accelerate harder than a_acc
@@ -388,7 +388,7 @@ class Follower:
             end = min(len(p.s) - 1, int(np.searchsorted(p.s, p.s[i] + slow_by)))
             piece = p.xy[i:end + 1:2]
             d = np.hypot(seen[:, None, 0] - piece[None, :, 0], seen[:, None, 1] - piece[None, :, 1])
-            near, where = d.min(axis=1), p.s[i] + 0.2 * d.argmin(axis=1)
+            near, where = d.min(axis=1), p.s[i:end + 1:2][d.argmin(axis=1)]
             if np.any((near < car.radius + self.stop_side) & (where <= p.s[i] + stop_by)):
                 speed, self.blocked = 0.0, True
             else:

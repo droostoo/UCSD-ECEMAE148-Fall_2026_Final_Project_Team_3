@@ -60,7 +60,7 @@ Watch in Foxglove: /navigator/path (3D panel), /navigator/status and /drive_prev
 (Clicking a goal in Foxglove needs the launch started with foxglove_readonly:=false, which also lets
 anyone on the same network publish to the car. Phone hotspot only.)
 """
-import math
+import math, queue
 import os
 import sys
 import threading
@@ -166,6 +166,7 @@ class Navigator(Node):
         self.status_pub = self.create_publisher(String, '/navigator/status', 5)
         self.shown = {}                                     # publisher -> the last path sent on it, sent again each second
         self.plan_id = 0
+        self.results = queue.SimpleQueue()
         self.create_timer(0.05, self.tick)
         self.create_timer(1.0, self.show_again)
         if self.saved_map:
@@ -207,14 +208,14 @@ class Navigator(Node):
 
     def on_rc(self, msg):
         self.rc_state, self.rc_at = msg.data, self.get_clock().now()
-        if msg.data != 'ARMED' and (self.follower is not None or self.shown):
+        if msg.data != 'ARMED' and (self.follower is not None or self.shown or self.goal is not None):
             self.clear()                                    # the person took the car: no carrying on afterwards
             self.say('the transmitter took over (%s): route dropped. Click the goal again to go on.' % msg.data)
 
     def on_located(self, msg):
         if bool(msg.data) != self.located:
             self.located = bool(msg.data)
-            if not self.located and (self.follower is not None or self.shown):
+            if not self.located and (self.follower is not None or self.shown or self.goal is not None):
                 # v65: lost again: the plan was made from a position that may have been wrong. Stop, forget it,
                 # and take it off Foxglove; click the goal again once the car is found.
                 self.clear()
@@ -275,7 +276,7 @@ class Navigator(Node):
             self.say('goal ignored: the car has not found itself on the saved map yet. Drive it 8 to 20 m by RC past walls, '
                      'or click where it stands with Publish 2D pose estimate.')
             return
-        if self.need_rc and self.rc_state != 'ARMED':
+        if not self.rc_ok():
             self.say('goal ignored: the transmitter is %s. Put SA on RUN and centre the throttle first.' % (self.rc_state or 'not heard'))
             return
         here = self.where()
@@ -312,7 +313,7 @@ class Navigator(Node):
         self.goal_msg = msg
         self.say('goal received: x %.1f, y %.1f. Planning%s...' % (msg.pose.position.x, msg.pose.position.y,
                                                                   ' (asking Nav2)' if self.nav2 is not None else ''))
-        threading.Thread(target=self.make_plan, args=(self.map, start, goal, here[2]), daemon=True).start()
+        threading.Thread(target=self.make_plan, args=(self.plan_id, self.map, start, goal, here[2]), daemon=True).start()
 
     def free_start(self, start, reach=1.0, step=0.05):
         """v73: the car's spot, or the nearest spot within reach that the planners accept (clear of the saved
@@ -328,12 +329,12 @@ class Navigator(Node):
         best = cand[ok][np.argmin(np.hypot(*(cand[ok] - start).T))]
         return best, float(math.hypot(*(best - start)))
 
-    def make_plan(self, m, start, goal, yaw, around=None):
+    def make_plan(self, mine, m, start, goal, yaw, around=None):
         """around: the points seen now, when this is a way round something (the old plan stays if none is found).
         v67, with Nav2: Nav2 is asked FIRST (it answers in a few hundredths of a second) and its route is shown
         and followed at once; ours is worked out afterwards, for comparison only. Before, ours came first and
         took 3 to 4 s on the Pi."""
-        mine = self.plan_id
+
         try:
             if around is not None:
                 m = nc.with_obstacles(m, around, start)
@@ -347,7 +348,7 @@ class Navigator(Node):
                 theirs, why = self.ask_nav2(m, raw, start, goal)
                 self.say('Nav2: %s in %.1f s' % ('a route' if theirs is not None else 'nothing (%s)' % why, time.monotonic() - t1))
                 if theirs is not None:
-                    self.adopt(theirs, start, yaw, None, '', mine)
+                    self.results.put((self.adopt, theirs, start, yaw, None, '', mine))
                     if not self.compare:                    # v67 (you asked): Nav2 alone, ours is not worked out
                         return
                     t0 = time.monotonic()                   # ours, to compare: the car is already on its way
@@ -357,7 +358,7 @@ class Navigator(Node):
                         ours = None
                         self.get_logger().error('our planner failed: %s: %s' % (type(e).__name__, e))
                     if ours is not None and self.ours_pub is not None and mine == self.plan_id:
-                        self.show(self.ours_pub, ours.xy)
+                        self.results.put((self.show, self.ours_pub, ours.xy, mine))
                     self.say('ours, to compare: %s (worked out in %.1f s)' % (
                         'none found' if ours is None else '%.0f m, about %.0f s' % (ours.length, ours.time), time.monotonic() - t0))
                     return
@@ -369,13 +370,13 @@ class Navigator(Node):
             if best is None:
                 self.say('no way round what is in the way: waiting' if around is not None else 'no way to that goal on this map')
                 return
-            self.adopt(best, start, yaw, around, note, mine)
+            self.results.put((self.adopt, best, start, yaw, around, note, mine))
         except Exception as e:                              # v59: say it, do not go silent
             import traceback
             self.get_logger().error(traceback.format_exc())
             self.say('PLANNING FAILED: %s: %s (full error in the launch terminal)' % (type(e).__name__, e))
         finally:
-            self.planning = False
+            self.results.put(None)
 
     def adopt(self, best, start, yaw, around, note, mine):
         """Show a plan and start following it (unless it was cancelled meanwhile, or leaves behind the car)."""
@@ -488,7 +489,27 @@ class Navigator(Node):
                 self.sources.append(('the depth camera' if name == 'camera' else 'a person', pts[-1]))
         return np.vstack(pts)
 
+    def rc_ok(self):
+        if not self.need_rc:
+            return True
+        return (self.rc_state == 'ARMED' and self.rc_at is not None
+                and 0 <= (self.get_clock().now() - self.rc_at).nanoseconds <= 500_000_000)
+
     def tick(self):
+        # Only the ROS timer installs routes. Discard callbacks from cancelled plans.
+        if (self.goal is not None or self.follower is not None or self.shown) and (
+                not self.located or not self.rc_ok()):
+            self.clear()
+            self.say('Route cancelled: check localization and RC, then send a new goal.')
+        while not self.results.empty():
+            item = self.results.get()
+            if item is None:
+                self.planning = False
+            elif item[-1] == self.plan_id and self.located and self.rc_ok():
+                if item[0] == self.show:
+                    self.show(*item[1:-1])
+                else:
+                    self.adopt(*item[1:])
         speed, steer, why = 0.0, 0.0, None
         f, here = self.follower, self.where()
         if f is None:
@@ -497,8 +518,8 @@ class Navigator(Node):
             why = 'position lost'
         elif not self.located:
             why = 'lost on the saved map'
-        elif self.need_rc and (self.rc_at is None or (self.get_clock().now() - self.rc_at).nanoseconds * 1e-9 > 0.5):
-            why = 'stopped: no word from the transmitter node (rc_teleop) for 0.5 s'
+        elif not self.rc_ok():
+            why = 'stopped: RC unavailable or not armed'
         else:
             pts = self.seen()
             x, y = here[0] - self.origin[0], here[1] - self.origin[1]
@@ -546,7 +567,7 @@ class Navigator(Node):
         if self.tried_at is not None and now - self.tried_at < 5.0:
             return
         self.tried_at, self.planning = now, True
-        threading.Thread(target=self.make_plan, args=(self.map, np.array(here), self.goal, yaw, pts), daemon=True).start()
+        threading.Thread(target=self.make_plan, args=(self.plan_id, self.map, np.array(here), self.goal, yaw, pts), daemon=True).start()
 
 
 def main():
