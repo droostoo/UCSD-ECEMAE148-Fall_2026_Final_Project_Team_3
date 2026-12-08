@@ -15,6 +15,12 @@ What runs (map_filter:=true, the default since v34):
     ekf_map            the map filter: SLAM + wheels + gyro (imu:=true) + GPS when usable.
                        Publishes map -> odom and /odometry/map
     gps_to_map         lets GPS in by itself when its fix is good (see gps_to_map.py)
+    lidar_fit          with lidar_input:=fit (v49): 12 m LiDAR snapshots fitted onto the map so far
+                       become the map filter's LiDAR input in place of slam_toolbox's pose. slam_toolbox
+                       still runs (its /map for the planner); /lidar_fit/map is the walls as placed.
+                       With lidar_input:=both, both go in: slam_toolbox's pose counts while the LiDAR
+                       sees enough AND it moves as wheels + gyro say (slam_pose_relay motion_check);
+                       the fitted snapshots count whenever one fits clearly.
     GPS driver         started here if the receiver is plugged in (gps_port exists),
                        unless gps:=false
 Settings: config/map_filter.yaml.
@@ -40,6 +46,13 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 SLAM_CONFIG = os.path.join(HERE, 'config', 'slam.yaml')
 MAP_CONFIG = os.path.join(HERE, 'config', 'map_filter.yaml')
 SLAM_NO_TF = '/tmp/team3_slam_map_filter.yaml'
+# lidar_input:=both (v49): the fitted snapshots as a third position input of the map filter (x, y, heading),
+# beside slam_toolbox's pose (pose0) and GPS (pose1). Each counts by the uncertainty it comes with:
+# slam_toolbox's is made large while the LiDAR sees too little or while it disagrees with wheels + gyro.
+BOTH = {'pose2': '/lidar_fit/pose',
+        'pose2_config': [True, True, False, False, False, True, False, False, False,
+                         False, False, False, False, False, False],
+        'pose2_queue_size': 5}
 
 
 def fusion_launch():
@@ -71,6 +84,16 @@ def start_gps_driver(gps, global_ekf, port):
 def setup(context):
     cfg = {k: LaunchConfiguration(k).perform(context)
            for k in ('map_filter', 'imu', 'gps', 'global_ekf', 'gps_port', 'gps_baud')}
+    try:
+        cfg['lidar_input'] = LaunchConfiguration('lidar_input').perform(context)
+    except Exception:
+        cfg['lidar_input'] = 'slam'
+    try:
+        cfg['saved_map'] = LaunchConfiguration('saved_map').perform(context)
+    except Exception:
+        cfg['saved_map'] = ''
+    if cfg['lidar_input'] not in ('slam', 'fit', 'both'):
+        raise RuntimeError('lidar_input must be slam, fit or both, not "%s"' % cfg['lidar_input'])
     slam_launch = os.path.join(get_package_share_directory('slam_toolbox'),
                                'launch', 'online_async_launch.py')
 
@@ -85,15 +108,28 @@ def setup(context):
         return [slam(SLAM_CONFIG)]
 
     gyro = dict(fusion_launch().EKF_GLOBAL_IMU) if cfg['imu'] == 'true' else {}
-    actions = [
+    if cfg['lidar_input'] == 'fit':
+        gyro = dict(gyro, pose0='/lidar_fit/pose')      # the map filter's LiDAR input
+    elif cfg['lidar_input'] == 'both':
+        gyro = dict(gyro, **BOTH)                       # slam_toolbox's pose stays pose0; the fit joins as pose2
+    # v65: fitting onto a SAVED map uses nothing of slam_toolbox's: it is left off, which frees about a core
+    # of the Pi for the fitting (5 to 6 s a fit on the car, 8 Dec, with slam_toolbox dropping scans too).
+    slam_needed = not (cfg['lidar_input'] == 'fit' and cfg['saved_map'])
+    actions = ([
         slam(slam_without_tf()),
         ExecuteProcess(
             cmd=['python3', os.path.join(HERE, 'slam_pose_relay.py'), '--ros-args',
-                 '-r', '__node:=slam_pose_relay', '--params-file', MAP_CONFIG],
-            output='screen', name='slam_pose_relay'),
+                 '-r', '__node:=slam_pose_relay', '--params-file', MAP_CONFIG]
+                + (['-p', 'motion_check:=true'] if cfg['lidar_input'] == 'both' else []),
+            output='screen', name='slam_pose_relay')] if slam_needed else []) + [
         Node(package='robot_localization', executable='ekf_node', name='ekf_map',
              output='screen', parameters=[MAP_CONFIG, gyro] if gyro else [MAP_CONFIG],
              remappings=[('odometry/filtered', '/odometry/map')]),
+    ] + ([ExecuteProcess(
+            cmd=['python3', os.path.join(HERE, 'lidar_fit.py'), '--ros-args',
+                 '-r', '__node:=lidar_fit', '--params-file', MAP_CONFIG]
+                + (['-p', 'saved_map:=' + cfg['saved_map']] if cfg['saved_map'] else []),
+            output='screen', name='lidar_fit')] if cfg['lidar_input'] in ('fit', 'both') else []) + [
         ExecuteProcess(
             cmd=['python3', os.path.join(HERE, 'gps_to_map.py'), '--ros-args',
                  '-r', '__node:=gps_to_map', '--params-file', MAP_CONFIG],
@@ -115,5 +151,7 @@ def generate_launch_description():
         DeclareLaunchArgument('global_ekf', default_value='false'),
         DeclareLaunchArgument('gps_port', default_value='/dev/gps'),
         DeclareLaunchArgument('gps_baud', default_value='115200'),
+        DeclareLaunchArgument('lidar_input', default_value='slam'),
+        DeclareLaunchArgument('saved_map', default_value=''),     # v51: with lidar_input:=fit, fit onto this saved map
         OpaqueFunction(function=setup),
     ])

@@ -99,6 +99,24 @@ imu_reader:
     speed_to_erpm_offset: 256.33
     stopped_erpm: 150.0
 
+imu_attitude:
+  ros__parameters:
+    # The car's pitch and roll from the IMU (imu_attitude.py, godspeed attitude:=true). Publishes
+    # /car/pitch_deg, /car/roll_deg, /car/accel, /imu/car. Feeds no filter.
+    # How the plate sits on the car is NOT set here: it is measured by imu_plate.py --save, which
+    # writes config/imu_plate.yaml (plate_pitch, plate_roll, rest_g). Without that file: level.
+    imu_in: /imu/data
+    odom_in: /odometry/local
+    publish_every: 4              # of the IMU's 104 readings a second: 4 = 26 messages a second
+    tau: 3.0                      # s      - driving: how gently the tilt is eased towards the accelerometer
+    tau_still: 0.3                # s      - parked: the same, firmly
+    smooth: 0.3                   # s      - the accelerometer is averaged over about this long first (shaking)
+    wheel_lag: 0.17               # s      - how late the wheels' account of acceleration arrives
+    wheel_accel_tau: 0.15         # s      - smoothing of the change of wheel speed (wheel_lag follows from it)
+    accel_trust: 1.5              # m/s2   - the car accelerating about this hard: accelerometer hardly used
+    g_trust: 0.6                  # m/s2   - reading this far from gravity's size: hardly used
+    jump_trust: 0.06              # rad    - reading suddenly this far from the gyro's account: hardly used
+
 scan_filter:
   ros__parameters:
     # LiDAR directions that see the car itself, as start,end pairs in degrees
@@ -136,6 +154,46 @@ rc_teleop:
     max_rate_hz: 100.0            # most commands per second while the sticks move
     topic: /teleop
 
+oak_terrain:
+  ros__parameters:
+    # The camera with the terrain network (oak_terrain.py + oak_camera.py; godspeed camera:=true
+    # terrain:=true). Replaces the ROS camera driver while it runs; config/oak.yaml is then not used.
+    python: /home/projects/terrain_ai/.venv/bin/python    # the terrain environment (depthai 3.13, depthai_nodes)
+    terrain: true                 # false = depth alone, through the same program
+    model: "luxonis/pp-liteseg:1024x512"                   # as terrain_ai/oak_dashboard.py. First use needs the internet once
+    # Depth: the same picture size and rate config/oak.yaml gave the ROS driver.
+    width: 768
+    height: 432
+    depth_fps: 10.0
+    # oak.yaml's confidence 200 and its two filters are OFF here. Measured on the car on 7 Dec with
+    # this camera library, same scene: 56% of pixels had a reading without them, 16% with all three.
+    # Which of the three costs the readings is not yet known; try them one at a time.
+    confidence: -1                # -1 = the camera library's default; 0-255 to set it
+    speckle_filter: false
+    spatial_filter: false
+    jpeg_quality: 80              # of the colour and overlay pictures
+    frame_id: oak_rgb_camera_optical_frame
+    status_log_s: 60.0            # s between rate lines in the launch terminal (always on /oak/status)
+
+terrain_map:
+  ros__parameters:
+    # Terrain classes painted onto the map (terrain_map.py; with camera:=true terrain:=true).
+    map_frame: map                # needs localizer2:=true; otherwise ...
+    fallback_frame: odom          # ... kept here, which drifts slowly
+    frame_wait_s: 15.0            # s to wait for the map frame before settling for the fallback
+    size_m: 100.0                 # the layer covers this many metres each way, centred where the car started
+    cell: 0.10                    # m
+    min_range: 0.45               # m   - nearest ground the camera sees
+    max_range: 3.5                # m   - beyond this a low camera places ground too roughly (1 deg of dip = 0.6 m at 3 m)
+    pixel_step: 4                 # every 4th pixel each way
+    min_votes: 2                  # pictures that must agree before a cell shows
+    draw_height: 0.03             # m above the floor the coloured points are drawn at, so they sit on top of the map
+    # Cost of each class in /terrain/grid (0 free ... 100 blocked). First guesses.
+    cost_road: 0
+    cost_sidewalk: 0
+    cost_terrain: 60              # grass, dirt
+    cost_vegetation: 100          # bushes, hedges
+
 depth_cloud:
   ros__parameters:
     depth_topic: /oak/stereo/image_raw
@@ -153,8 +211,11 @@ obstacle_grid:
     info_topic: /oak/stereo/camera_info
     grid_topic: /camera/obstacle_grid
     points_topic: /camera/obstacle_points
+    near_topic: /camera/obstacles_near    # v56: the voted obstacle cells within near_reach of the car, sent with every picture used
+    near_reach: 5.0               # m     (the navigator listens to this; the whole grid goes out once a second)
     grid_frame: map               # needs localizer2:=true (or the outdoor filter); otherwise ...
     fallback_frame: odom          # ... the grid is kept here, which drifts slowly
+    frame_wait_s: 15.0            # s to wait for the map frame before settling for the fallback
     decimation: 4                 # every 4th pixel each way
     max_rate_hz: 5.0              # depth frames used per second at most
     size_m: 100.0                 # the grid covers this many metres each way, centred where the car started
@@ -167,8 +228,18 @@ obstacle_grid:
     drop_depth: 0.15              # m   - further below the ground than this is ignored
     min_points: 3                 # points in a cell before one frame counts as a vote
     hit: 0.7                      # vote for an obstacle
-    miss: 0.35                    # vote against (ground seen there, or seen past it)
+    miss: 0.35                    # vote against when ground is seen there
+    through_miss: 0.12            # vote against when the camera sees PAST the cell (was 0.35, the same as miss) ...
+    clear_margin: 1.0             # m - ... and only when it sees at least this far past it (was 0.3)
+    # (v55, from plaza5's 1024 depth pictures replayed: foliage and railings are partly seen through, and
+    #  that voted them away again. Obstacles marked 21.8 -> 37.8 m2; LiDAR walls in view that have a depth
+    #  obstacle beside them 52 -> 64 %; obstacles on open floor 0.33 -> 0.80 m2.)
     occupied_at: 1.5              # votes needed: 3 frames in a row
+    ground_bias_deg: -1.2         # deg - how the flat floor under the car reads against the camera mount (40 real
+                                  #       pictures, 7 Dec: -0.8 to -2.0). Taken out before a slope is called a ramp.
+    profile: true                 # also judge ramps, steps, stairs and drops (terrain_profile.py) ->
+    profile_topic: /camera/profile_grid       # ... this layer (coding in depth_terrain.py). Simulated depth only so far
+    base_frame: base_link
     # (all first estimates: tried on simulated scenes, not yet on the car)
 
 ekf_local:

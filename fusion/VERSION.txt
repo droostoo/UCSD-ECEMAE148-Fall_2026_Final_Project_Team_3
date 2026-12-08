@@ -1,3 +1,890 @@
+fusion v73 - 2026-12-08
+
+NO CALIBRATED VALUE CHANGED. Everything else is v72.
+FROM YOUR LOG (8 Dec, map_align FOUND the saved map, but the goal was not reached):
+  - Nav2's planner gave up starting after 60 s waiting for the `saved` frame (it only exists once the car is
+    placed). It now waits up to an hour (initial_transform_timeout, config/nav2_planner.yaml).
+  - Nav2 refused the goal: "Start occupied": the car stood where the saved map has something within the car's
+    padded outline. The navigator now plans from the nearest clear spot within 1 m and says so ("planning from
+    the clear spot 0.25 m away"), and gives Nav2 that start. No clear spot within 1 m: the goal is refused with
+    the reason (drive into the open).
+
+---------------------------------------------------------------------------------------
+fusion v72 - 2026-12-08
+
+NO CALIBRATED VALUE CHANGED. Everything else is v71.
+FROM YOUR LOG (8 Dec): after a click, the navigator flipped between "found" and "LOST" every few seconds.
+map_align.py's checks kept missing, so it took fresh looks, and during each look (about half a second) it
+set the held shift to nothing: its status said FINDING and TF saved -> map stopped. Now the held shift stays
+in place during a look; only two agreeing looks replace it.
+
+---------------------------------------------------------------------------------------
+fusion v71 - 2026-12-08
+
+NO CALIBRATED VALUE CHANGED. NOT RUN ON THE CAR.
+WHERE THE CAR IS ON A SAVED MAP, NEW WAY (you asked, 8 Dec: "bring back slam_toolbox", "weight localizer 2"):
+  godspeed_drive.launch.py map:=<name>  now runs LOCALIZER 2 EXACTLY AS WHEN MAPPING (slam_toolbox + the map
+  filter, lidar_input slam, its own frame `map`), and a new node, map_align.py, finds where localizer 2's map
+  lies on the saved map: ONE shift + turn, published as TF  saved -> map  and HELD. The car's position is
+  localizer 2's own, at its full rate; the saved map only adds that shift. It cannot get "lost" any more:
+  checks every 3 s only nudge the shift (30 % of the way), and if they keep missing it widens, then looks
+  again, using the old shift meanwhile.
+  How it finds the shift: the last 45 s of LiDAR, placed in localizer 2's map, looked for over the whole saved
+  map; two looks in a row that agree = found. Or click with "Publish 2D pose estimate".
+  TRIED on plaza2's drive found on plaza5's map (another night), with a perfect localizer 2 from 4 starts:
+  found after 2 to 7 m, 0.03 to 0.19 m off; then never more than 0.22 m off over 120 m, 168 of 173 checks
+  fitted. With wheels + gyro alone in place of localizer 2 (15 deg drift): found after 6 and 10 m; worst
+  2.6 m on the way, 0.03 / 0.17 m off at the end. 0.3 to 0.5 s a look here.
+  FOXGLOVE: set the 3D panel's display frame to `saved`. /map_align/status says FINDING or ON THE SAVED MAP.
+  The saved layers (/saved/...), the route and Nav2 are in `saved`; the live camera layers and slam_toolbox's
+  /map stay in `map` and are drawn in the right place through TF.
+  align:=fit gives the v56-v70 way (lidar_fit.py, no slam_toolbox).
+ALSO (v70, not run on the car): with align:=fit a car is LOST only after 50 m without a fit (was 20), each
+failed fit is logged with its reason, and the lost search can be held to a GPS circle; map_gps.py <map>
+<recording> ties a saved map to GPS from a mapping drive's fixes (gps_anchor.json). map_align.py does not
+use GPS yet: it did not need it on the plaza recordings.
+
+---------------------------------------------------------------------------------------
+fusion v69 - 2026-12-08
+
+NO CALIBRATED VALUE CHANGED. NOT RUN ON THE CAR. Everything else is v68.
+WHY THE CAR DID NOT MOVE (8 Dec, drive:=true, a good 17 m route planned): the transmitter node
+(rc_teleop.py) sends STOP on /teleop 20 times a second even with the sticks centred, and the mux ranks
+/teleop above /drive. The navigator's commands never reached the motor. My note that "the transmitter
+overrides" was true in the worst way: it always overrode.
+NOW, only with godspeed_drive.launch.py drive:=true:
+  - rc_teleop, ARMED with the throttle centred, sends one STOP and then stays silent; /drive gets through.
+  - ANY throttle, the KILL switch, a lost radio link or a missing joystick: sent as always, at once.
+  - rc_teleop tells its state on /rc/state. The navigator takes a goal only while it says ARMED, DROPS its
+    route when it says anything else (so the car does not set off again when you let go), and stops if
+    rc_teleop goes quiet for 0.5 s.
+  The steering stick alone does nothing while yielding (throttle centred).
+Everything without drive:=true behaves as before.
+Nav2: inflation_radius 0.6 -> 0.9 (it complained it was smaller than the padded outline).
+
+---------------------------------------------------------------------------------------
+fusion v68 - 2026-12-08
+
+NO CALIBRATED VALUE CHANGED. NOT RUN ON THE CAR. Everything else is v67.
+FROM YOUR LOG (8 Dec): Nav2 gave a route and the navigator refused it ("runs into something on our map").
+Nav2 kept its 0.28 m wide outline of the car just clear of walls; our navigator asks for 0.30 m from the
+car's centre line. Nav2's outline is now padded to the same 0.30 m (config/nav2_planner.yaml,
+footprint_padding 0.16), and the check allows 5 cm of slack. A goal clicked on an obstacle, outside the
+mapped floor or closer than 0.30 m to something is now refused with that reason.
+
+---------------------------------------------------------------------------------------
+fusion v67 - 2026-12-08
+
+NO CALIBRATED VALUE CHANGED. NOT RUN ON THE CAR. Everything else is v66.
+ROUTE PLANNING FASTER (you asked, 8 Dec: it took 3 to 4 s on the Pi, all of it OUR planner; Nav2 answered
+in under 0.1 s but was asked second):
+  - planner:=nav2 is now THE DEFAULT, and Nav2 alone plans: its route is shown and followed at once.
+    Our planner is not run (you asked), except when Nav2 gives no route (ours is then tried, and the
+    status says so) and for a way round something in the way (Nav2's map does not hold what the car
+    sees now). A quick cell-by-cell route of ours (0.05 s here) still gives Nav2 the direction to
+    arrive in. navigator parameter compare:=true brings back our route beside Nav2's.
+  - our planner itself is about twice as fast (6.4 -> 3.3 s over 8 routes on plaza5_full here): the map
+    lookups are done by hand, the first smoothing once per margin instead of three times, and the
+    smoothing stops once settled. Routes come out within 2 cm of before; in 2 of 8 cases it now picks
+    another of its three lines (one of them 0.5 s slower on a 19 s route).
+  - a new goal takes the old route off the map at once; a cancel while a plan is being made holds.
+
+---------------------------------------------------------------------------------------
+fusion v66 - 2026-12-08
+
+NO CALIBRATED VALUE CHANGED. Everything else is v65.
+CANCEL (you asked, 8 Dec): Foxglove "Publish 2D point" anywhere on the map stops the car, forgets the goal
+and takes the route off the map. A new goal still simply replaces the old one. The route now also
+disappears on arrival (it used to stay drawn).
+
+---------------------------------------------------------------------------------------
+fusion v65 - 2026-12-08
+
+NO CALIBRATED VALUE CHANGED. NOT RUN ON THE CAR. Everything else is v64.
+YOU REPORTED (8 Dec): after some driving by RC the car loses track of where it is on the saved map.
+I do not know the cause yet (the lidar_fit lines of that run will say). Three changes that bear on it:
+  1. LOST AGAIN: when no snapshot has fitted onto the saved map for 20 m of driving, the car is declared
+     lost again and the whole-map search runs again (as at the start). The navigator stops, drops its plan
+     and takes the route off Foxglove; click the goal again once "ON THE SAVED MAP" is back.
+     Tried on plaza2: found at 8 m, wheels + gyro then knocked 5 m and 30 deg off: LOST AGAIN 8 m later,
+     found again 4 m after that, 0.09 m off at the end.
+  2. slam_toolbox is no longer started when driving on a saved map (nothing used it there). On the car a
+     fit took 5 to 6 s and slam_toolbox was dropping scans: the Pi was short of time. The start-up
+     countdown now waits for the map filter (/odometry/map) instead of slam_toolbox's /map.
+     /map is therefore NOT published in this mode: look at /saved/cost or /saved/map.
+  3. A click with "Publish 2D pose estimate" still re-places the car at any time.
+
+---------------------------------------------------------------------------------------
+fusion v64 - 2026-12-08
+
+NO CALIBRATED VALUE CHANGED. Everything else is v63.
+YOU REPORTED (8 Dec, screenshot): Nav2 drew a small loop near the car. Nav2 makes the car ARRIVE facing
+exactly the way the Foxglove arrow was dragged; a goal near the car with the arrow pointing elsewhere
+can only be reached by looping. Now Nav2 is asked to arrive the way OUR route arrives (straight from the
+car to the goal if ours has none), so the drag no longer matters. goal_heading:=click (navigator
+parameter) brings back the old behaviour.
+
+---------------------------------------------------------------------------------------
+fusion v63 - 2026-12-08
+
+NO CALIBRATED VALUE CHANGED. Everything else is v62.
+YOU REPORTED (8 Dec): plans were made ("plan: nav2 route, 5 m ...") but the path did not show in
+Foxglove. /navigator/path and /navigator/path_ours are now plain messages, sent again every second while
+there is a plan (they were "latched", sent once, and latched messages have twice failed to arrive on this
+car). /navigator/status is plain again too: start the echo before clicking.
+
+---------------------------------------------------------------------------------------
+fusion v62 - 2026-12-08
+
+NO CALIBRATED VALUE CHANGED. Everything else is v61.
+FOUND FROM YOUR LOG (8 Dec): with the car found and a goal clicked, our planner crashed
+("m > k must hold") on a route under about 1.5 m: too few points to smooth. Short routes now plan
+(tried here 0.6 to 2 m). A goal under 0.5 m from the car is refused with that reason. If our planner
+fails for any other reason, Nav2 is still asked (planner:=nav2) instead of the whole plan stopping.
+The status line now warns when the route has a turn tighter than the car can steer (0.72 m): your
+second Nav2 route had a 0.5 m turn (Nav2's smoothing, or ours of its line).
+
+---------------------------------------------------------------------------------------
+fusion v61 - 2026-12-08
+
+NO CALIBRATED VALUE CHANGED. Everything else is v60.
+FOUND FROM YOUR LOG (8 Dec): lidar_fit said "FOUND on the saved map by driving" at 11:07:13, but the
+navigator still refused goals 30 s later: the latched /lidar_fit/located never reached it (nor, in v59,
+the latched saved map). The navigator now also reads /lidar_fit/status, sent every second: "ON THE SAVED
+MAP ..." = found. lidar_fit says "FOUND ..., settling" for the 1.3 s while localizer2 moves the car there.
+
+---------------------------------------------------------------------------------------
+fusion v60 - 2026-12-08
+
+NO CALIBRATED VALUE CHANGED. Everything else is v59.
+FOUND FROM YOUR LOG (8 Dec): every goal got "goal ignored: no map yet". The navigator never received the
+saved map over ROS (/saved/cost: one message of 1.3 million cells), though Foxglove and Nav2 showed it.
+Now godspeed_drive gives the navigator the map's NAME and it reads /home/projects/maps/<name>/layers.npz
+itself (plan_on:=cost reads the combined cost, plan_on:=lidar the LiDAR walls). It says on
+/navigator/status: "saved map plaza_all (cost) read from its file: 1127 x 1151 cells of 0.05 m".
+Also: map_play.py's "Playing ..." line now shows when it starts (it only showed at shutdown).
+Tried here on plaza5_full's real file.
+
+---------------------------------------------------------------------------------------
+fusion v59 - 2026-12-08
+
+NO CALIBRATED VALUE CHANGED. Only the navigator's messages changed; everything else is v58.
+YOU REPORTED (8 Dec): a goal reached the car (/move_base_simple/goal, frame map) but /navigator/status
+stayed silent. Now:
+  - it says "goal received ... Planning..." at once, then "our route: ... in N s", then "Nav2: ... in N s",
+    then the plan;
+  - an error while planning is said on /navigator/status ("PLANNING FAILED: ...") and printed in full in
+    the launch terminal, instead of vanishing;
+  - /navigator/status keeps its last line (latched): read it at any time with
+        ros2 topic echo /navigator/status --qos-durability transient_local --qos-reliability reliable
+
+---------------------------------------------------------------------------------------
+fusion v58 - 2026-12-08
+
+NO CALIBRATED VALUE CHANGED. NOT RUN ON THE CAR. Everything in v57, plus:
+
+NAV2'S PLANNER DRAWS THE ROUTE (you asked, 8 Dec):   godspeed_drive.launch.py map:=plaza_all planner:=nav2
+  Starts Nav2's planner_server (Smac Hybrid-A*: plans with the car's turning circle and its heading at the
+  start) and a lifecycle manager, in the namespace /godspeed so it cannot clash with a teammate's Nav2.
+  Settings: config/nav2_planner.yaml. It plans on /saved/cost with the grades kept (trinary_costmap false),
+  turning radius 0.80 m (the car's is 0.72 m), forward only, never through unknown cells.
+  ESTIMATE to check: the footprint, 0.50 x 0.28 m with base_link at the rear axle.
+  Our navigator asks it for the route, smooths it a little, gives it speeds and drives it. Our own route is
+  worked out too and shown on /navigator/path_ours, and the status line gives both lengths and times.
+  If Nav2 gives nothing in 6 s, or its route runs into something on our map, ours is driven and it says so.
+  Ways round an obstacle are still planned by ours (Nav2's map here does not hold what the car sees now).
+  With planner:=nav2 the DIRECTION you drag in Foxglove is where the car must face at the goal.
+  If a Nav2 package is missing, the launch stops and prints the apt install line.
+  planner:=ours (the default) is exactly v57.
+  Tested here only with a stand-in for Nav2 (no ROS here).
+
+---------------------------------------------------------------------------------------
+fusion v57 - 2026-12-08
+
+NO CALIBRATED VALUE CHANGED. NOT RUN ON THE CAR.
+
+THE CAR FINDS ITSELF ON THE SAVED MAP (you reported, 8 Dec: "the car does not know where it is").
+Before, with map:=<name> the car assumed it stood where the mapping drive started, and only searched
+3 m / 10 deg around that. Put down anywhere else, it never found the map. Now it starts LOST, anywhere:
+  by driving  every 4 m driven, the last 8 m of LiDAR is searched for over the WHOLE saved map (every
+              place, every turn); two searches 4 m apart that agree = found.
+              TRIED on plaza2's drive (7 Dec) searched for on plaza5's map (another night), from 8 starting
+              places: found after 8 m 7 times and 12 m once, within 0.12 m and 0.9 deg; then held by the
+              usual 12 m snapshot fits. From 143 starts with the plain search: 136 found within 36 m
+              (median 8 m), none more than 0.64 m / 3.8 deg off (the next fit corrects that).
+  by a click  Foxglove 3D panel, "Publish 2D pose estimate": click where the car stands, drag the way it
+              faces. The LiDAR's last second refines it if it fits clearly nearby (18 of 47 test clicks up to
+              2 m / 20 deg off: 0.07 m median, worst 0.28 m), else the click is taken as given.
+  A standing car cannot be found by the LiDAR alone: from one spot the view is too alike in too many
+  places (right 61 % of the time over the whole map). Hence driving or a click.
+  /lidar_fit/status (text) says LOST or ON THE SAVED MAP; /lidar_fit/located (true/false) is what the
+  navigator waits for: no goal is taken and nothing is driven while lost.
+GPS is NOT used for this yet: the saved map does not know where it lies on Earth (no GPS anchor), and the
+plaza recordings' GPS was never accepted. See the reply of 8 Dec.
+
+---------------------------------------------------------------------------------------
+fusion v56 - 2026-12-08
+
+NO CALIBRATED VALUE CHANGED. NOTHING IN THIS VERSION HAS RUN ON THE CAR.
+The navigator now ships inside fusion (navigator_node.py, nav_core.py: the same files as navigator/).
+
+CLICK A GOAL, SEE THE ROUTE, WATCH IT GO (you asked, 8 Dec):
+    ros2 launch /home/projects/final_project/fusion/godspeed_drive.launch.py map:=plaza_all foxglove_readonly:=false
+  starts operation mode + the navigator on the saved map (/saved/cost) + people.py.
+  drive:=false is the default: the route and the commands (/drive_preview) are shown, the car stays still.
+  drive:=true sends them to /drive. top_speed:=1.0 m/s. plan_on:=lidar plans on the walls only.
+  foxglove_readonly:=false lets Foxglove send the goal AND lets anyone on the network publish to the car.
+  The route is drawn by OUR planner (nav_core.py), not Nav2: the car has no Nav2 controller installed and
+  your teammate's Nav2 planner is set to a 2.3 m turning circle. A Nav2 route can be fed in later.
+  New in the navigator: goals in another frame than map are refused with the reason; a route that leaves
+  more than 70 deg off the car's nose is shown but not driven (no reversing yet); when something stands
+  in the way for 2 s a way round is planned with what is seen blocked too; the status says which sensor
+  stopped the car.
+
+WHAT IS IN FRONT OF THE CAR NOW (you asked: fast, efficient, people):
+  1. LiDAR (/scan_filtered), as before. A silent LiDAR stops the car.
+  2. Depth camera: obstacle_grid.py now also sends /camera/obstacles_near, its VOTED obstacle cells within
+     5 m, with every picture (the whole grid goes out only once a second). The navigator stops for 3 or
+     more cells together. I first tried the raw per-picture points: on plaza5 they put "obstacles" on the
+     ground 0.65-1 m ahead in most pictures, so they are not used.
+     MEASURED on plaza5's 925 depth pictures: the voted cells would have stopped the car at 9 places
+     where you in fact drove through (53 pictures, 5.7 %). Some may be real near misses of a planter;
+     expect some false stops, each followed by a way round. Off: navigator param camera_topic:=''.
+  3. People: people.py (new) takes the terrain network's person/rider pixels and reads their distance from
+     the depth picture; 0.2 ms a picture, no second network. The navigator keeps 0.5 m round each.
+     MEASURED on the 40 plaza2 pictures, where you say nobody was present: it reports a "person" in 3 of
+     them (a red chair, a bag, something 7 m off). So today it is extra caution round some objects, NOT
+     person detection you can rely on. Legs are stopped for by 1 and 2 like any obstacle. A real person
+     detector (a detection network on the OAK) is the fix and is not built.
+
+map_make.py <recording name> <map name> now finds the recording in /home/projects/bags (it failed for you).
+
+---------------------------------------------------------------------------------------
+fusion v55 - 2026-12-08
+
+NO CALIBRATED VALUE CHANGED. Two depth settings changed, from your data (config/fusion.yaml, obstacle_grid):
+    through_miss 0.12 (was 0.35, the same as miss)     clear_margin 1.0 m (was 0.3)
+YOU REPORTED (8 Dec): the depth layer does not fully mark the bushes. From plaza5's pack (what each of
+1024 depth pictures saw) replayed here with different rules: an obstacle cell lost votes whenever the
+camera measured something further away in the same direction, and foliage and railings are partly seen
+through, so they were voted away again. Seeing past a cell now counts a third as much, and only when
+the camera sees a metre or more past it. Ground seen in the cell still clears it at full weight.
+    obstacles marked                                                    21.8 -> 37.8 m2
+    LiDAR walls in the camera's view with a depth obstacle beside them   52 -> 64 %
+    obstacles on open floor (over 0.4 m from any LiDAR wall)             0.33 -> 0.80 m2
+The price: something that stood there and left (a person) takes longer to fade unless the ground under
+it is seen. NOT SEEN ON A PICTURE OF THE MAP YET, and I cannot tell bushes from other obstacles in the
+numbers: rebuild plaza5 from its recording and look.  Everything else is v54.
+
+MERGING (you asked, 8 Dec):   map_make.py <first> <name> --with <another> [--with <a third> ...]
+        e.g.                  map_make.py plaza5 plaza_all --with plaza2
+  The further recording is found on the first one's map by itself (every place, every turn; it need
+  not start where the first did), fitted onto it piece by piece, and every layer is voted from all the
+  recordings together. It must share ground with the first: 10 to 15 m with the same walls in view.
+  If it cannot be found the build stops and says so.
+  TRIED HERE on your two drives of the plaza from different nights (plaza5's pack + plaza2's scans):
+  plaza2 was found (85 % of a 12 m piece on plaza5's map), 144 of its 145 pieces fitted, and the merged
+  LiDAR map has single walls (34271 wall cells; plaza5 alone 28375). 85 s here. NOT RUN ON THE CAR, and
+  only the LiDAR was merged in that trial (I have no camera pictures of plaza2 here beyond 40).
+
+---------------------------------------------------------------------------------------
+fusion v54 - 2026-12-08
+
+NO CALIBRATED VALUE CHANGED. One new setting from real data: obstacle_grid ground_bias_deg -1.2.
+
+FROM THE FIRST MAPS MADE IN MAPPING MODE (plaza5 from the pack, plaza5_full from the recording):
+  * The pack build took 66 s, the full build 136 s (not 6 minutes: lighter recording, 4 cores). But the
+    pack had dropped 60 % of the depth pictures and a third of the terrain pictures, and its map had
+    20 % less ground covered and half the obstacle cells. YOU DECIDED (8 Dec): map with the pack off,
+    quality before build speed. godspeed_map.launch.py now has pack:=false as its default; pack:=true
+    still works. imu_attitude.py stays on in mapping mode either way (see ramps, below).
+  * Depth obstacles, measured on plaza5_full against the LiDAR map: 45 m2 marked, only 0.6 m2 (1 %) of
+    it on open floor more than 0.4 m from a LiDAR wall. That layer's false alarms are low.
+    YOU REPORT: bushes are not fully marked. Not fixed here; the likely cause is that foliage is seen
+    through, which votes a cell clear again. The frames in plaza5's pack.npz would let me check.
+  * Ramps: 11.7 m2 marked, 5.1 m2 of it on open floor, and of 1173 ramp cells 968 lay in patches under
+    10 cells: noise. NEW: a patch must have 25 cells to be a ramp, 3 to be a step or a drop, 6 for
+    "ground not seen"; smaller ones become flat. On plaza5_full's layers: ramps 11.7 -> 0.7 m2, steps on
+    open floor 1.7 -> 0.6 m2, drops on open floor 0.9 -> 0.4 m2.
+  * THE CURVED PATH IS A REAL RAMP (you told me), and the map shows almost no ramp there. Cause: a ramp
+    was judged against the ground the car stands on, so while the car drives up it, the ramp ahead
+    reads flat and those votes win. NEW: a cell is a ramp by its slope against LEVEL: the car's pitch
+    (/car/pitch_deg, recorded) + how the ground ahead lies against the car - 1.2 deg (what the flat floor
+    reads on this camera, from 40 real pictures). map_make.py takes the pitch from the recording and
+    says in info.txt whether it had one. NOT YET SEEN ON THE REAL RAMP: plaza5 was recorded with the
+    pitch program off (my v53 change, undone here). plaza2 has the pitch: rebuild that one to check.
+    Whether the two curved lines are the ramp's two edges or one wall drawn twice, I cannot tell yet.
+
+---------------------------------------------------------------------------------------
+fusion v53 - 2026-12-08
+
+NO CALIBRATED VALUE CHANGED. Only mapping mode (godspeed_map.launch.py) and map_pack.py changed.
+
+plaza3 (8 Dec, v52): WITH THE PACK ON THE PI WAS OVERLOADED (91 % of all four cores, load 7.9; Foxglove
+froze). ps showed the camera program at 72 % of a core (as always) and map_pack.py at 50 %, new.
+YOU ASKED: keep the pack at the same rate and resolution, and a bare view of what has been covered.
+  * The pack keeps its rate: 5 depth pictures and all (4) terrain pictures a second, as before.
+  * It no longer unpacks the depth pictures it does not use (they arrive still packed; half are dropped
+    unopened), and it reads the kept ones without copying them.
+  * It now sends the bare view itself: /terrain/grid, the ground the camera has covered so far, by
+    class, placed with the car's live position, every 3 s. In Foxglove: the 3D panel with /map and
+    /terrain/grid. (It can smear where the live position jumps; the built map is not affected.)
+  * With the pack on, mapping mode leaves out terrain_map.py (15 % of a core: the pack's view replaces
+    it) and imu_attitude.py (18 %: pitch and roll, which the map does not use; not recorded then).
+  Expected: about the load of plaza2, which ran fine. NOT MEASURED: I cannot run it here. Check with
+      top -bn1 | head -4          (load average under about 4.5, "id" 15 or more)
+  If it is still overloaded:  godspeed_map.launch.py name:=... pack:=false  (then map_make.py takes 6 min).
+
+---------------------------------------------------------------------------------------
+fusion v52 - 2026-12-08
+
+Only the names changed (you asked, 8 Dec). Everything else is v51.
+    map_mode.launch.py    ->  godspeed_map.launch.py      mapping:    ... godspeed_map.launch.py name:=plaza3
+    drive_mode.launch.py  ->  godspeed_drive.launch.py    operation:  ... godspeed_drive.launch.py map:=plaza3
+godspeed.launch.py itself is unchanged; both start it with their own settings.
+(In the notes below, read map_mode / drive_mode as these two.)
+If v50 or v51 was deployed, the old two files are still on the car. Remove them in the container:
+    rm -fv /home/projects/final_project/fusion/map_mode.launch.py /home/projects/final_project/fusion/drive_mode.launch.py
+
+---------------------------------------------------------------------------------------
+fusion v51 - 2026-12-08
+
+NO CALIBRATED VALUE CHANGED. godspeed.launch.py without new switches behaves as in v49/v50.
+Holds everything in v43 to v50.
+
+YOU ASKED (8 Dec): two launch files from now on, one for mapping and one for operation; the map pack
+only when mapping; localisation tuned for each; and the map built in under a minute.
+
+  MAPPING     ros2 launch .../fusion/map_mode.launch.py name:=plaza3
+              python3 .../fusion/map_make.py plaza3
+    as v50, and it now also runs map_pack.py: every terrain picture and every second depth picture is
+    judged while you drive and boiled down to /home/projects/maps/plaza3/pack.npz (about 50 MB for 13
+    minutes, written once a minute and at the end). map_make.py plaza3 then builds from the pack and
+    never opens the 5 GB recording. Position: live localizer2 for the preview only; the stored map's
+    positions are fitted after the drive.
+    The fitting also runs on all the Pi's cores now.
+    map_make.py plaza3 --full   builds from the recording as before (needed after a change to the depth
+                                or terrain settings: the pack was judged with the old ones).
+  OPERATION   ros2 launch .../fusion/drive_mode.launch.py map:=plaza_v6      (or without map:=)
+    records nothing, writes no pack. Live depth layers on (obstacles, steps, drops), terrain live.
+    Position: with map:=<name>, LiDAR snapshots are fitted onto the SAVED map's walls (lidar_input fit,
+    lidar_fit.py seeded with the map), so the car knows where it is on that map. Start within about 3 m
+    and 10 degrees of where the mapping drive started; the first fit comes after 12 m of driving.
+    Without a map: lidar_input both. The saved layers go out on /saved/map, /saved/terrain/grid,
+    /saved/camera/obstacle_grid, /saved/camera/profile_grid, /saved/cost.
+
+MEASURED HERE (not on the car):
+  * plaza2 built from a pack: 35 s here against 54 s without (2 cores here; the path fit is nearly all
+    of it). The Pi took 100 s for the fit on one core and has 4, so my guess for the Pi is 1 to 1.5
+    minutes in all, against 6. UNDER A MINUTE NEEDS THE MAC (or a measured Pi run that says otherwise):
+    copy the map's folder over and run  map_make.py --pack pack.npz <name> --dir .
+  * A pack build against a build from the same pictures: identical LiDAR map; terrain, clear ground and
+    flat cells within a few percent, in the same places (simulated drive); on 40 real pictures the
+    step cells came out the same (104) and obstacles 108 against 100.
+  * Packing costs 12 ms a depth picture and 9 ms a terrain picture here (roughly 3 times that on the Pi).
+  * Fitting onto a saved map (simulated: a second drive started 1.4 m and 6 deg off, with drift):
+    17 fits, position within 0.16 m of the truth for nine tenths of the drive after the first fit.
+NOT RUN ON THE CAR: map_pack.py, drive_mode.launch.py, lidar_fit.py (in any mode), map_play --prefix.
+If the pack cannot be written, the recording is still there: map_make.py <name> --full.
+
+STILL OPEN: false "ramp" specks on open pavement (plaza_v6); operation mode does not yet check the
+live layers against the saved ones; merging two maps; nothing sends the car anywhere (the navigator).
+
+---------------------------------------------------------------------------------------
+fusion v50 - 2026-12-07
+
+NO CALIBRATED VALUE CHANGED. godspeed.launch.py behaves exactly as in v49. Holds everything in v43 to v49.
+
+YOU ASKED (7 Dec): two separate versions, one for mapping and one for driving; the mapping one first.
+  MAPPING MODE, one command:
+      ros2 launch /home/projects/final_project/fusion/map_mode.launch.py name:=plaza3
+    starts godspeed set up for mapping (teleop, localizer2 for the live preview, camera + terrain
+    network, terrain colours on the live map) AND records what a map is built from to
+    /home/projects/bags/plaza3. It refuses to start onto a recording that exists. Ctrl-C to stop.
+      python3 /home/projects/final_project/fusion/map_make.py plaza3
+    then builds the map (positions fitted after the drive, every layer voted) into /home/projects/maps/plaza3.
+  In mapping mode the live depth layers are off (camera_grid:=false): they are built afterwards from
+  the recorded depth pictures, and the Pi's time goes to recording. It records the raw sensors only:
+  about 5 GB for 12 minutes (plaza2, recording everything, was 8.1 GB).
+  NOT RUN ON THE CAR YET (checked here with stand-ins for ROS: the switches exist in godspeed and
+  every topic map_make.py and a replay read is recorded).
+
+DRIVING MODE (a launch of its own: position fitted against the SAVED map, fast live layers for
+obstacle avoidance) is not written yet.
+
+---------------------------------------------------------------------------------------
+fusion v49 - 2026-12-07
+
+NO CALIBRATED VALUE CHANGED. NOTHING ON THE RUNNING CAR CHANGES UNLESS YOU ADD lidar_input:=fit OR
+lidar_input:=both TO THE LAUNCH (default slam = as before). Holds everything in v43 to v48.
+
+YOU ASKED (7 Dec): put the fitting into localizer2, and use each method where it is strong.
+  lidar_fit.py      the fitting, live, as a LiDAR input of localizer2's map filter. Every 4 m driven it
+                    lays the last 12 m of scans onto the map so far and, only when that fits clearly,
+                    tells the filter where the car is. Also sends /lidar_fit/map (the walls as placed).
+  godspeed.launch.py ... lidar_input:=slam | fit | both
+      slam   as before: slam_toolbox's pose is the filter's LiDAR input.
+      fit    the fitted snapshots replace it. slam_toolbox still runs (its /map).
+      both   both go in, each counting by its uncertainty:
+               slam_toolbox  while the LiDAR sees plenty AND its position moves as wheels + gyro say
+                             (new check in slam_pose_relay.py: 2 deg / 0.3 m from one position to the
+                             next, 1.5 deg over 5 s). Otherwise it hardly counts.
+               the fit       whenever a snapshot fits clearly.
+               GPS           as before, when its fix is good.
+  replay.launch.py takes lidar_input too, so each can be tried on a recording before any drive.
+
+MEASURED ON plaza2, here, by streaming the recorded scans (not through the real filter):
+  share of a revisit's LiDAR points that land on the first visit's walls (within 10 cm)
+      localizer2 as replayed with slam_toolbox's pose    55 %
+      the fit, live (only the past)                      76 %    110 of 142 snapshots fitted
+      map_make.py after the drive                        85 %
+  The gyro check would have held slam_toolbox back for 41 % of its positions on that drive.
+  NOT RUN ON THE CAR: lidar_fit.py as a ROS program, and `both` through the real filter. A fit takes
+  0.2 s here, about 0.7 s on the Pi (from tonight's build): at 3.5 m/s one every 1.1 s.
+
+map_make.py now prints that share for every build ("revisits landing on the first visit's walls"),
+and --path FILE builds from a replay's trajectory.csv, so slam / fit / both can be compared by number.
+
+DEPTH LAYERS, after plaza_v5 (steps or stairs up over a fifth of the floor):
+  * Stairs rule: a bump of noise in front of a wall made the floor between them "stairs". Now only
+    risers that follow each other within 0.55 m, each higher than the last, make a flight.
+  * A step needs the middle of its cell to rise, not just its top tenth (false steps on open floor
+    stood a median 0.8 cm high). On the 40 real pictures, steps on open floor: 483 -> 234 cells,
+    stairs 140 -> 24.
+  * On the map a step or drop must be what MOST pictures of that cell say (was a quarter), seen 3
+    times (was 2), from within 2.5 m (was 4): beyond 2 m false drops rose from 1.5 % to 6-12 %.
+  Still not checked on a real curb, ramp or staircase.
+
+NOT IN THIS VERSION: separate settings for mapping and for driving (asked 7 Dec; see the reply),
+localising on a SAVED map with lidar_fit, merging two maps, the Mac viewer.
+
+---------------------------------------------------------------------------------------
+fusion v48 - 2026-12-07
+
+NO CALIBRATED VALUE CHANGED. NO SETTING OF THE RUNNING CAR CHANGED. Holds everything in v43 to v47.
+
+A NEW WAY TO BUILD THE MAP, AS YOU ASKED FOR IT (7 Dec): the position first, then every sensor
+painted at that position, each cell taking what most pictures agree on. No SLAM, no replay.
+
+  map_make.py <recording> <name>          e.g.  map_make.py /home/projects/bags/plaza2 plaza_v5
+      1. Position: wheels + gyro (/odometry/local), corrected wherever a 12 m piece of the LiDAR
+         picture fits clearly onto what the earlier pieces mapped. Where nothing fits (open ground,
+         a field) the wheels + gyro path is kept as it is.          --position fitted (default)
+         Or the position localizer2 gave while driving, as it is.   --position localizer2
+         Or wheels + gyro alone.                                    --position wheels
+      2. LiDAR map: every scan painted at its place.
+      3. Terrain layer (the network's labels), depth obstacles, and ramps / steps / stairs / drops,
+         painted at the same places. Saved as map_save.py saves (lidar.pgm, layers.npz with every
+         layer and the combined cost, picture.png, info.txt) plus path.csv (the path used).
+  map_core.py is the method (numpy + OpenCV). It needs the car's launch NOT at all: it only reads
+  the recording. So the car can be building a new recording while an old one is turned into a map.
+
+MEASURED ON plaza2 (771 s, 579 m), built here from the files scan_export.py and depth_sample.py made:
+  * LiDAR map with single walls and square pillars, where every SLAM build (plaza, plaza_v2,
+    plaza_v4) drew the walls two or three times. 110 of 145 pieces fitted; typical correction
+    7 cm and 0.5 deg, largest 0.96 m and 2.7 deg. Built in 50 s here (a guess for the Pi: 5 to
+    7 minutes with the camera layers; the old build took 13 and gave doubled walls).
+  * By the end of the drive the wheels + gyro path was 15.5 deg and 5.6 m off the map. I wrote on
+    this day that the gyro held the heading to a few degrees: that was wrong, read off a picture.
+  * GPS: all 772 fixes in the recording say "no fix" (status -1, no position). It took no part.
+  * Camera mount, checked on 40 real depth pictures: the ground in front of the car lies within
+    1 to 2 cm and 1 to 2 deg of where the calibrated mount puts it. On open pavement the obstacle
+    layer marks 5 to 60 of about 7700 points a picture (under 1 %), so its settings stand for now.
+
+THE SLOPES-AND-DROPS LAYER AGAINST 40 REAL PICTURES (taken at night): three faults found and fixed.
+  * A bush or wall right in front of the lens was fitted as "the ground" (9 deg, 15 cm off) and
+    everything judged against it. Now a fit that far from the mount is thrown away.
+  * On a polished floor the floor itself gives no depth and reflections lie BELOW it: it read as
+    stairs down everywhere. Now nothing is called a drop unless the floor in front of the car is
+    actually seen (1000 points), and a low surface seen first and far is "unknown", not a drop.
+  * The picture's edge columns hold no depth: that read as "ground not seen" in every picture.
+  It is also about 10 times faster (no loop over cells).
+  STILL NOT CHECKED: a real curb, ramp, drop or staircase (the 40 pictures show none clearly), and
+  daylight. On the polished floor it still calls some reflections steps. Until a recording with
+  those exists, treat the layer as a first version; layers.npz keeps cost_no_depth beside cost.
+
+ALSO: scan_export.py now also takes /odometry/map (localizer2's position) out of the recording.
+NOT IN THIS VERSION: merging two maps, the map viewer for the Mac. map_build.py (the SLAM replay
+build) is left in but map_make.py replaces it.
+
+---------------------------------------------------------------------------------------
+fusion v47 - 2026-12-07
+
+NO CALIBRATED VALUE CHANGED. NEW BEHAVIOUR ON THE CAR: with camera_grid:=true the depth program now
+also publishes /camera/profile_grid (profile: true in config/fusion.yaml; set false to switch it off).
+Nothing drives by it. Holds everything in v43 to v46.
+
+plaza_v4 (7 Dec, --profile gyro, rate 2, LiDAR only): NOT FIXED. The outer walls are still drawn
+two or three times, turned against each other; the copies lie closer than in plaza_v2. Holding
+SLAM's heading to within 3 deg of the gyro per scan was not enough, or made a different fault.
+Which, is not known: the build's path has not been looked at. No more blind builds: scan_export.py
+(below) brings the scans and the motion here, where a map can be built and judged in seconds.
+
+YOU ASKED (7 Dec): does the depth layer work, can it see people, and it must find slopes, drops, stairs.
+  * State before this version: obstacle_grid.py marks whatever stands 5 cm (near) to 17 cm (at 4 m)
+    or more above the ground the car stands on, up to 60 cm, seen in 3 pictures. A person's legs
+    are that, so a person within 4 m is marked as an obstacle (not known to be a person). It was
+    NEVER CHECKED ON REAL PICTURES; its one real result so far (plaza_v2) was in the wrong frame.
+    It could not see drops at all (anything below the ground was ignored) and called a ramp an
+    obstacle.
+  * NEW: depth_terrain.py + terrain_profile.py (moved in from navigator/). Every depth picture is
+    judged as a fan of cells: flat, ramp (with its slope), step up, stairs up, drop, stairs down,
+    ground not seen. The pictures vote on the map -> /camera/profile_grid:
+        0 flat, 20-60 ramp (20 at 3 deg, 60 at 23 deg), 80 ground not seen, 99 step or stairs up,
+        100 drop or stairs down, -1 not seen.
+    map_build.py and map_save.py put it in the saved map: layers.npz gets `profile`, and the cost
+    now has ramps (20-60) and blocks steps, stairs and drops. "Ground not seen" is saved and drawn
+    (orange) but NOT put in the cost. layers.npz also gets cost_no_depth (LiDAR + terrain network
+    only) in case the depth layers turn out wrong. picture.png: ramp blue, step dark red, drop
+    magenta. map_play.py publishes the layer.
+  * TESTED ON SIMULATED DEPTH ONLY (18 scenes, and driving up to a curb, a drop and two ramps on a
+    map). Real depth has holes (44% of pixels on this car) and more noise. Expect false steps and
+    false "ground not seen" until it has been tuned on real pictures: depth_sample.py is for that.
+  * One fix found on the way: a wall seen beyond a stretch with no depth was labelled flat. A
+    surface standing clearly higher after such a hole is now a step.
+
+NEW TOOLS (read a recording, write one small file to /home/projects/maps/, change nothing):
+  depth_sample.py <recording>     40 depth pictures spread over the drive, with the terrain
+                                  network's picture and the colour picture nearest each (10-15 MB)
+  scan_export.py <recording>      every LiDAR scan and the car's motion (wheels, gyro, positions,
+                                  GPS) (5-10 MB)
+  Both have --selftest. Neither has read a real recording yet.
+
+NOT IN THIS VERSION: merging two maps (map_merge.py), repainting the camera layers with the
+corrected path, the map viewer for the Mac.
+
+---------------------------------------------------------------------------------------
+fusion v46 - 2026-12-07
+
+NO CALIBRATED VALUE CHANGED. NO SETTING OF THE RUNNING CAR CHANGED (config/slam.yaml is as it was).
+Holds everything in v43, v44 and v45.
+
+WHY THE PLAZA WALLS COME OUT DOUBLE (measured on the path of the plaza_v2 build, 771 s, 579 m):
+  * The recording is intact (ros2 bag info: every sensor at its full rate).
+  * Wheels + gyro alone draw the first lap and the last lap as two parallel loops. After 118 m
+    they are 0.1 m from where SLAM (just after joining a loop) says the car is, after 192 m 0.6 m.
+  * SLAM's heading is the faulty part. It changed by more than 2 deg from one tenth of a second
+    to the next 250 times, by more than 5 deg 29 times, wandered up to 35 deg away from the gyro,
+    and was 22 deg off for the whole last lap. That last lap is the second, turned copy of the walls.
+  * Loops WERE joined (at 109, 217, 297 and 464 s, pulling the car 1.3 to 3.2 m and the heading
+    back to within a few deg of the gyro each time). So the loop search was not the main fault,
+    and my v42 explanation (loop never joined because of the 3 m search) was wrong or at most
+    part of it.
+  * Why SLAM's heading is poor here is not established. Likely: open ground, the LiDAR sees 12 m,
+    so often only a short piece of wall; possibly also scans touching the ground on slopes.
+
+NEW:
+  map_build.py ... --profile gyro     holds SLAM's heading to the gyro's: a scan may be turned 3 deg
+                                      at most to fit (20 without it), and turning costs score.
+  NOT TESTED ON THE CAR. Only the LiDAR map can show whether it works. If the gyro itself drifts
+  by more than about 3 deg over a drive, loops become harder to join with this profile.
+  The same weakness is in the map the car builds while driving; nothing there is changed yet.
+
+---------------------------------------------------------------------------------------
+fusion v45 - 2026-12-07
+
+NO CALIBRATED VALUE CHANGED. NO SETTING OF THE RUNNING CAR CHANGED (config/slam.yaml is as it was).
+CHANGED DEFAULTS OF map_build.py ONLY: --loop-search 8 -> 10, and the new --loop-window is twice
+the loop search (20) where builds until now used the car's 8. Holds everything in v43 and v44.
+
+plaza_v2 (7 Dec, plaza2, loop search 8): THE WALLS ARE STILL DOUBLE. Measured on picture.png, the
+two copies of the outer walls lie about 4 to 6 m apart and are turned against each other by
+several degrees. Raising the loop search alone could not fix that: SLAM found the old place but,
+when it tries to fit the new scan onto the old ones, it slides it at most 4 m to each side
+(loop_search_space_dimension 8). The drift was at or past that reach.
+
+NEW:
+  map_build.py ... --loop-window M    the reach of that fit, full width in metres. Default: twice
+                                      the loop search, so what SLAM finds it can also reach.
+  NOT TESTED ON THE CAR, AND NOT CERTAIN TO JOIN THE LOOP: the fit must also score well enough
+  (two thresholds, unchanged), and a wider reach costs computing time on every attempt, so it is
+  more likely that scans are skipped at --rate 2. If walls are still double after this, the next
+  suspects are those thresholds and the turning drift between the two passes.
+  STILL TRUE: the camera layers are painted in order of time. When a loop is joined late, the LiDAR
+  map is corrected but terrain and depth painted before the join keep the drift they had.
+
+---------------------------------------------------------------------------------------
+fusion v44 - 2026-12-07
+
+NO CALIBRATED VALUE CHANGED. NO SETTING OF THE RUNNING CAR CHANGED. Holds everything in v43.
+
+NEW (you asked on 7 Dec: the map takes too long to build, can it run at about double speed):
+  map_build.py ... --rate 2      plays the recording twice as fast, so a 13 minute drive builds in
+                                 about 6.5 minutes. Default is 1: without --rate nothing changes.
+  NOT TESTED ON THE CAR. The risk: SLAM takes the newest scan whenever it is free. If the Pi cannot
+  keep up at double speed it uses fewer scans, and the map can come out worse or a loop can be
+  missed. The camera layers get fewer pictures the same way (fewer votes per cell). Judge a fast
+  build against one made at 1 from the same recording before trusting the speed.
+
+---------------------------------------------------------------------------------------
+fusion v43 - 2026-12-07
+
+NO CALIBRATED VALUE CHANGED. One fix to v42.
+
+FIRST RUN OF map_build.py (7 Dec, plaza2, 772 s): it started and played the recording, but the
+depth layer said "No map frame (not mapping): the grid is kept in odom". In a replay the first
+depth picture arrives about a second before SLAM has a position, and the layer then stayed in the
+drifting odom frame for the whole build, so it cannot line up with the map.
+FIXED: obstacle_grid.py and terrain_map.py now wait up to 15 s (frame_wait_s) for the map frame
+before settling for odom. On the car with localizer2:=false they therefore start 15 s later.
+
+---------------------------------------------------------------------------------------
+fusion v42 - 2026-12-07
+
+NO CALIBRATED VALUE CHANGED. NO SETTING OF THE RUNNING CAR CHANGED (config/slam.yaml is as it was).
+
+FIRST MAP SAVED ON THE CAR (7 Dec, plaza, 58 x 64 m): layout right, terrain layer painted (885 m2
+road or sidewalk, 119 m2 grass or dirt), but the outer walls came out double: the loop round the
+courtyard was never joined. Likely cause: SLAM looks for a place it has been before only within
+3 m of where it thinks it is (loop_search_maximum_distance), and the drift after 100 m+ was more.
+
+NEW (you asked on 7 Dec: rebuild the map from the recording with changed settings; a depth layer
+built from the recorded data; the mapper with three layers, LiDAR + CV + depth):
+  map_build.py <recording> <name>
+                    Builds a map with all its layers from a recording, car not running. Plays the
+                    raw sensor data back through the programs the car runs (SLAM, both filters,
+                    terrain_map.py, obstacle_grid.py) and saves the result to
+                    /home/projects/maps/<name>/ when the recording ends. Takes as long as the
+                    recording. Settings can be changed per build:
+                      --loop-search M   default 8 (the car runs 3)
+                      --gps             default: GPS left out, so layers line up with the LiDAR map
+  replay.launch.py  new arguments loop_search, gps, layers, save_as (map_build.py sets them).
+                    Without them it runs exactly as before.
+  map_save.py       also saves the depth layer (/camera/obstacle_grid, started live with
+                    camera_grid:=true): in layers.npz, in red in picture.png, and as blocked in
+                    the combined cost wherever the LiDAR map is not already a wall.
+  map_play.py       also publishes the saved depth layer.
+
+THE THREE LAYERS
+  LiDAR    slam_toolbox's map: walls at the LiDAR's height (14.5 cm).
+  CV       terrain_map.py: the terrain network's ground classes, placed by the camera's geometry.
+  depth    obstacle_grid.py (written for v35, not used since): things standing on the ground up to
+           0.6 m high, from the depth pictures. Its thresholds were set for the ROS driver's
+           filtered depth; the camera now runs unfiltered, so expect false obstacles until tuned.
+  combined blocked always wins: wall 100, depth obstacle 100, else terrain cost, else free.
+
+NOT DONE, AND NOT TESTED ON REAL DATA:
+  * map_build.py has not been run. Its parts were checked with stand-in launch modules only.
+  * Whether loop-search 8 joins the plaza loop is not known until it is tried on plaza2.
+  * Positions are still worked out in order of time: what was painted before a loop is joined
+    keeps the drift it had. A build that corrects earlier positions afterwards is not written.
+  * Not in the mapper yet: drops, ramps and stairs (terrain_profile.py exists, not connected),
+    merging several recordings into one map, the 3D model, the roughness layer.
+  * It runs on the car's Pi, not on the Mac as first planned: the recordings and every library it
+    needs are already there.
+
+---------------------------------------------------------------------------------------
+fusion v41 - 2026-12-07
+
+NO CALIBRATED VALUE CHANGED. With terrain:=false (the default) everything starts as in v38.
+
+FIRST LAUNCH WITH terrain:=true (7 Dec, outdoors at night): READY in 10.4 s, depth 10 pictures a
+second with a reading on 52% of pixels, terrain network 4.5 a second, overlay in Foxglove showed
+pavement, grass and bushes as different classes.
+
+NEW (you asked on 7 Dec: colour the map; save a map a teammate can test route planning on):
+  terrain_map.py    Starts with camera:=true terrain:=true (terrain_map:=false leaves it out).
+                    Paints the network's ground classes onto the map:
+                      /terrain/map_points   coloured points, one per 10 cm cell (Foxglove 3D panel,
+                                            colour mode RGB): road, sidewalk, terrain, vegetation
+                      /terrain/grid         the same as a cost layer: road/sidewalk 0, terrain 60,
+                                            vegetation 100, not seen -1 (first guesses, in fusion.yaml)
+                    Each pixel is placed where its line of sight meets the ground, from the
+                    calibrated camera mount. Only ground is painted, only out to 3.5 m, never
+                    behind a wall, bush or person, and a cell needs 2 pictures to show.
+  map_save.py <name>   With the launch running: saves the LiDAR map (standard ROS map: lidar.pgm +
+                    lidar.yaml), the terrain layer, a combined cost and a picture to
+                    /home/projects/maps/<name>/.
+  map_play.py <name>   With the car NOT running: puts a saved map back on /map and /terrain/grid,
+                    with a pretend car standing at a chosen spot, so a route planner can be tried
+                    on the real map from a desk. Refuses to start if the car's launch is running.
+
+TESTED ONLY ON MADE-UP DATA:
+  * terrain_map.py: label pictures rendered from a made-up scene were painted back onto the right
+    cells (0 wrong away from boundaries); nothing painted behind a bush, a wall or a person.
+  * Known weakness: the ground is taken as flat and the car as level. If the nose dips 1 degree,
+    ground 2.5 m away is drawn about 0.3 m off. Slopes and braking are not corrected yet
+    (/car/pitch_deg exists since v38 but is not used here).
+  * map_save.py's files were checked on a made-up map. map_play.py has not been run at all.
+  * The depth layer (obstacles, drops, ramps from depth) is NOT in the map yet: next.
+
+---------------------------------------------------------------------------------------
+fusion v40 - 2026-12-07
+
+NO CALIBRATED VALUE CHANGED. Only the terrain:=true camera program differs from v39.
+
+FIRST RUN OF THE CAMERA PROGRAM ON THE CAR (7 Dec, oak_camera.py --check): it started first
+time. Link USB 3, depth lined up with colour, depth about 9 pictures a second, terrain network
+about 4 a second (5 Dec on the old cable: 1.9 for both).
+
+CHANGED BECAUSE OF WHAT THAT RUN SHOWED:
+  * Depth settings in terrain mode: confidence 200, speckle filter and spatial filter (carried
+    over from config/oak.yaml in v39) are now OFF. Same scene, one after the other: a reading on
+    56% of pixels without them, 16% with all three. Which of the three is to blame is not known
+    yet. They are still there to switch on: oak_terrain in config/fusion.yaml.
+    Without them the depth may hold more wrong points; that has not been looked at yet.
+  * The start-up line no longer says "OVER 8% APART, CHECK" about the focal length. The picture's
+    own figure (fx 542.8 at 768 wide, a 70.6 degree view) is right; the stored calibration is for
+    a narrower crop of the sensor. The ROS driver's picture was that narrower crop, so in
+    terrain mode the camera sees about 9% wider than before.
+
+STILL NOT DONE:
+  * The launch with terrain:=true has not been run yet (only the camera half by hand).
+  * Colour keeps its lens distortion, so labels and depth disagree slightly at the picture edges.
+
+---------------------------------------------------------------------------------------
+fusion v39 - 2026-12-07
+
+NO CALIBRATED VALUE CHANGED. With terrain:=false (the default) everything starts exactly as in v38.
+
+NEW, OFF BY DEFAULT (you asked on 7 Dec for the team's terrain network inside the launch):
+  godspeed.launch.py camera:=true terrain:=true
+    The camera is then run by oak_terrain.py instead of the ROS camera driver:
+      oak_camera.py    runs in the terrain environment (/home/projects/terrain_ai/.venv), owns the
+                       camera, runs PP-LiteSeg on it. Its camera calls follow
+                       terrain_ai/oak_dashboard.py and oak_rgbd_test.py (A. Stewart's work); those
+                       files are not changed.
+      oak_terrain.py   the ROS half: starts oak_camera.py and publishes what it sends.
+    Why two halves: the network needs depthai 3.13 + depthai_nodes, which ROS's Python does not
+    have, and that environment cannot load ROS. They talk over a private pipe (no network port;
+    the web page on port 8080 is not started).
+    Topics:
+      /oak/stereo/image_raw, /oak/stereo/camera_info    depth, as before (same names, size 768x432,
+                       10 a second asked for, frame oak_rgb_camera_optical_frame), so depth_cloud.py,
+                       obstacle_grid.py and the startup countdown work unchanged
+      /terrain/labels, /terrain/camera_info             a class number per pixel (list in oak_terrain.py)
+      /terrain/overlay/compressed                       the picture with classes painted on: watch this
+      /oak/rgb/image_raw/compressed                     the colour picture the network saw
+      /oak/status                                       link speed and picture rates
+    Depth is lined up with the colour camera, and each picture carries the time it was taken.
+    If the network cannot start (model not stored and no internet), depth runs alone and says so.
+    If the camera half stops, the ROS half prints its last lines and starts it again.
+    Settings: oak_terrain in config/fusion.yaml. config/oak.yaml is not used in this mode; the
+    depth settings it held (confidence 200, speckle and spatial filter, left-right check, subpixel)
+    are asked of the camera again, and the start-up lines say which were accepted.
+
+CHECK BY HAND (launch stopped; no ROS involved):
+    cd /home/projects/terrain_ai
+    /home/projects/terrain_ai/.venv/bin/python /home/projects/final_project/fusion/oak_camera.py --check
+
+NOT TESTED ON THE CAR - THIS IS THE RISKIEST PART OF v39:
+  * oak_camera.py was written without the camera or its library to hand. It was run only against
+    a stand-in for the library. The calls copied from the team's scripts are proven on the car;
+    the new ones (depth lined up with colour, reading focal length from the picture, capture
+    times, link speed) follow Luxonis's documentation and each falls back if refused.
+  * Expected focal length for the 768-wide depth picture: about 560. The start-up line prints it.
+  * Picture rates are unknown. The team measured 1.9 a second for the network and for depth on
+    5 Dec. If the link line says USB 2, that is the likely limit: the network's result is large.
+  * /terrain/labels is not used by anything yet (no cost-map layer reads it).
+
+---------------------------------------------------------------------------------------
+fusion v38 - 2026-12-07
+
+NO CALIBRATED VALUE CHANGED (steering centre 0.5112, wheel model, mounts, TX15 limits as v37).
+Nothing about where the car thinks it is changes: no filter reads anything new.
+
+NEW, ON BY DEFAULT (you asked for the IMU attitude program on 7 Dec; it only publishes):
+  imu_attitude.py   The car's pitch and roll from the IMU, started with the IMU by godspeed.
+                    attitude:=false leaves it out.
+                      /car/pitch_deg   nose UP is positive (a ramp up reads +)
+                      /car/roll_deg    right side DOWN is positive
+                      /car/accel       the car's own acceleration, gravity taken off (x forward, y left)
+                      /imu/car         gyro and accelerometer turned into the car's frame
+                    The gyro carries the tilt; the accelerometer corrects it when it can be
+                    believed. The car's own acceleration is taken off first, using the wheels
+                    (change of speed, and speed x turn rate in corners), so a launch does not
+                    read as a hill. Settings: imu_attitude in config/fusion.yaml.
+
+NEW TOOL (reads a recording; writes one file, and only with --save):
+  imu_plate.py <recording> [--save]   How the IMU's plate sits on the car. Record the car
+                    standing still, turned half a turn, standing still again (a third stand a
+                    quarter turn on gives a check figure). Turning the car tells the plate's
+                    tilt from the floor's slope. --save writes config/imu_plate.yaml, which
+                    imu_attitude.py reads at the next launch. Without that file the plate
+                    counts as level and the readings carry its tilt (a degree or two, constant).
+                    Delete the file to go back. imu_plate.py --selftest runs anywhere.
+                    The plate's tilt is deliberately NOT put into SENSOR_MOUNTS: the filters
+                    use only the turn rate, which a degree or two of tilt does not change.
+
+HOW IT DID ON MADE-UP DRIVES (stand, 3 m/s2 launch, 6 degree ramp, corner at 3.6 m/s2, 4 m/s2 stop):
+  worst pitch error 0.25 deg, worst roll error 0.2 deg; the ramp read 5.9 of 6.0 deg.
+  Left alone, the accelerometer would have read 17 deg in the launch and 20 in the corner.
+  Wheels 30% off in launches and stops: ramp 5.8 deg. Two minutes on rough ground (shaking
+  1.5 m/s2) with the gyro 0.05 deg/s off: typical error 0.3 deg, worst 1.0.
+  imu_plate.py found a made-up plate tilt to 0.05 deg on a floor sloping 0.8 deg.
+
+NOT TESTED ON THE CAR:
+  * imu_attitude.py and imu_plate.py have run only on made-up data. First run: lift the
+    nose by hand and watch /car/pitch_deg go positive.
+  * wheel_lag (0.17 s) assumes how late /odometry/local reports a change of speed. If
+    /car/pitch_deg kicks at the start and end of a launch, that is the number to tune.
+  * The plate's tilt cannot be told from the accelerometer's own zero error (around a
+    degree for this kind of chip). The correction removes both together.
+  * The accelerometer reads 1.03 g standing still. Slopes come out about 3% small.
+  * v37's GPS logic has still not been driven (see below).
+
+---------------------------------------------------------------------------------------
+fusion v37 - 2026-12-03
+
+NO CALIBRATED VALUE CHANGED (steering centre 0.5112, wheel model, mounts, TX15 limits as v36).
+
+WHAT BEHAVES DIFFERENTLY (you asked on 3 Dec: GPS must go out and come back in by itself,
+also through a building, and must not be believed more than it deserves):
+  gps_to_map.py     How GPS is judged and passed to the map filter. Still judged ONLY against
+                    the car's own motion, never against where the filter thinks the car is.
+    * Path-shape test: the last ~20 fixes are laid over the path wheels + gyro drove in the
+      same seconds. More than shape_max_miss (1.5 m) off -> POOR, nothing passed on.
+    * Sliding test: the same fit may not be turned more than shape_max_turn_deg (6) against
+      what it has been so far (a GPS drifting steadily sideways fits, but turned).
+    * Uncertainty given to the filter = the measured miss (path shape, line-up), never less
+      than gps_xy_std (1.0 m). Before: always 1.0 m.
+    * The line-up's own certainty is worked out from the miss measured, not an assumed 1 m.
+    * No fixes are passed on while the car stands (min_speed 0.2 m/s).
+    * If GPS follows the car but stays over 4 m from the map for 30 fixes, the line-up is
+      done again from scratch (align_redo_after).
+    * Through a building: the line-up is kept, so GPS rejoins without lining up again,
+      5 to 20 s after the signal is clean.
+  slam_pose_relay.py  When the LiDAR sees enough again after open ground, SLAM's uncertainty
+                    comes down from the open value to the trusted one over settle_s (3 s)
+                    instead of at once, so the position eases over instead of snapping.
+                    settle_s: 0 gives v36's behaviour.
+  Indoors with no GPS nothing changes, except the 3 s easing after open ground (which does
+  not occur indoors: the LiDAR always sees enough there).
+
+NEW TOOLS (read recordings, change nothing):
+  localizer_report.py <recording>   is localizer 2 behaving: rates, gyro, GPS states, each
+                    path against GPS, jumps (SLAM's own corrections are told apart), wheel
+                    speed against GPS, verdict and suggested settings. Fixed since the copy
+                    you ran on 3 Dec: reads each setting from the right file (it showed
+                    "min_points 3"), leaves out GPS-based suggestions when GPS did not fit
+                    the drive, judges the wheels only at 1.5 m/s and above.
+  gps_check.py      no arguments: six made-up drives (open, building, bouncing signal,
+                    sliding GPS, frozen GPS, walking pace) through the v36 and v37 logic with
+                    PASS/FAIL. With recordings: the same comparison on real drives.
+
+WHAT THE 3 DEC RECORDINGS SAY (your run of gps_check.py, v36 logic -> v37 logic):
+  outdoor_imu1 (jittery, reversing)  pulls over 0.5 m caused by GPS: 58 -> 0; snap-backs by
+                    SLAM: 28 -> 4 (biggest 8.2 m -> 2.1 m); fixes passed on: 86% -> 18%.
+  outdoor_imu3 (clean, walking pace) GPS stays held out (6% passed, biggest pull 0.02 m).
+  The filter inside gps_check.py is a small stand-in for ekf_map. Its v36 run reproduced
+  what the car logged that night (same states at the same seconds, biggest snap 8.16 m
+  against the car's 8.20 m).
+
+NOT DONE YET, AND NOT TESTED ON THE CAR:
+  * v37 has not been driven. First drive: watch /gps/map_status and run localizer_report.py.
+  * GPS still has little say while the LiDAR sees enough (SLAM is trusted to 5 cm). The
+    "GPS anchor" mode discussed on 3 Dec (SLAM for motion, GPS for the long run) is not in
+    this version.
+  * Every new number (1.5 m, 6 deg, 30 fixes, 3 s) is a first estimate from two recordings
+    and the made-up drives.
+  * This receiver reads low below about 1.5 m/s; GPS can only be judged properly on a
+    drive at 2 m/s or more in the open.
+
+CLEANUP ON THE CAR (container, once, after deploying v37): the candidate copy is now the
+real file.
+  rm -v /home/projects/final_project/fusion/gps_to_map_new.py
+
+---------------------------------------------------------------------------------------
 fusion v36 - 2026-12-03
 
 NO CALIBRATED VALUE CHANGED (steering centre 0.5112, wheel model, mounts, TX15 limits as v35).

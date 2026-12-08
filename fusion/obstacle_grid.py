@@ -6,6 +6,9 @@ obstacle_grid.py - what the camera's depth says is standing on the ground, as a 
         -> /camera/obstacle_grid     nav_msgs/OccupancyGrid, 10 cm cells, frame map
                                      100 = obstacle, 0 = seen and clear, -1 = not known
         -> /camera/obstacle_points   this frame's obstacle points (for the 3D view)
+        -> /camera/profile_grid      ramps, steps, stairs and drops (profile: true; depth_terrain.py
+                                     has the coding: 0 flat, 20-60 ramp, 80 ground not seen,
+                                     99 step or stairs up, 100 drop or stairs down)
 
 Started by godspeed.launch.py camera:=true camera_grid:=true. Settings: config/fusion.yaml.
 
@@ -40,7 +43,7 @@ class ObstacleGrid:
     def __init__(self, size_m=100.0, cell=0.10, min_range=0.35, max_range=4.0,
                  ground_tol=0.05, ground_slope=0.03, max_height=0.60, drop_depth=0.15,
                  min_points=3, hit=0.7, miss=0.35, clear_margin=0.30,
-                 occupied_at=1.5, top=4.0, bottom=-2.0):
+                 occupied_at=1.5, top=4.0, bottom=-2.0, through_miss=None):
         self.cell = cell
         self.n = int(round(size_m / cell))
         self.min_range, self.max_range = min_range, max_range
@@ -48,6 +51,7 @@ class ObstacleGrid:
         self.max_height, self.drop_depth = max_height, drop_depth
         self.min_points = min_points
         self.hit, self.miss, self.clear_margin = hit, miss, clear_margin
+        self.through_miss = miss if through_miss is None else through_miss      # vote against when seen PAST (not ground seen)
         self.occupied_at, self.top, self.bottom = occupied_at, top, bottom
         self.score = np.zeros((self.n, self.n), np.float32)     # > occupied_at = obstacle
         self.seen = np.zeros((self.n, self.n), bool)            # ever judged at all
@@ -88,7 +92,38 @@ class ObstacleGrid:
             return cells[counts >= self.min_points]
 
         hit = counted(obstacle)
-        gnd = np.setdiff1d(counted(ground), hit, assume_unique=True)
+        gnd = counted(ground)
+        valid = np.isfinite(dist) & (dist >= self.min_range)
+        far = None
+        if valid.any():
+            bearing = np.arctan2(points[valid, 1] - cam_xy[1], points[valid, 0] - cam_xy[0])
+            far = far_by_bearing(bearing, dist[valid])
+        self.apply(hit, gnd, far, cam_xy, 0.0)
+        return points[obstacle]
+
+    def update_counts(self, obst_xy, obst_n, gnd_xy, gnd_n, far, cam_xy, yaw):
+        """One depth picture already counted into cells on the car (map_pack.py): cell centres on the map with
+        the number of obstacle / ground points in each, and `far` = the furthest reading per 2 degrees of
+        bearing RELATIVE TO THE CAR (far_by_bearing), the car heading `yaw` on the map."""
+        if self.origin is None:
+            self.origin = np.asarray(cam_xy, np.float64) - 0.5 * self.n * self.cell
+
+        def counted(xy, n):
+            if not len(xy):
+                return np.zeros(0, np.int64)
+            ij, ok = self.cells(np.asarray(xy, np.float64))
+            self.outside += int(np.asarray(n)[~ok].sum())
+            flat = ij[ok, 0] * self.n + ij[ok, 1]
+            cells, inv = np.unique(flat, return_inverse=True)
+            total = np.bincount(inv, weights=np.asarray(n, np.float64)[ok])
+            return cells[total >= self.min_points]
+
+        self.apply(counted(obst_xy, obst_n), counted(gnd_xy, gnd_n), far, cam_xy, yaw)
+
+    def apply(self, hit, gnd, far, cam_xy, yaw):
+        """The votes of one picture. hit, gnd: flat cell numbers. far: furthest reading per bearing bin, the
+        bearings measured from the direction `yaw` (0 = map axes)."""
+        gnd = np.setdiff1d(gnd, hit, assume_unique=True)
         score, seen = self.score.reshape(-1), self.seen.reshape(-1)
         score[hit] = np.minimum(score[hit] + self.hit, self.top)
         score[gnd] = np.maximum(score[gnd] - self.miss, self.bottom)
@@ -97,22 +132,16 @@ class ObstacleGrid:
 
         # Seen past: an obstacle cell that this frame looked straight through (something
         # further away was measured in the same direction) and that got no hit loses votes.
-        valid = np.isfinite(dist) & (dist >= self.min_range)
-        if valid.any():
-            bearing = np.arctan2(points[valid, 1] - cam_xy[1], points[valid, 0] - cam_xy[0])
-            bins = np.floor((bearing + math.pi) / math.radians(2.0)).astype(np.int64) % 180
-            far = np.zeros(180, np.float32)
-            np.maximum.at(far, bins, dist[valid].astype(np.float32))
+        if far is not None:
             cand = np.flatnonzero(score > 0.0)
             if cand.size:
                 cand = np.setdiff1d(cand, hit, assume_unique=True)
                 cx = self.origin[0] + (cand // self.n + 0.5) * self.cell - cam_xy[0]
                 cy = self.origin[1] + (cand % self.n + 0.5) * self.cell - cam_xy[1]
                 rng = np.hypot(cx, cy)
-                b = np.floor((np.arctan2(cy, cx) + math.pi) / math.radians(2.0)).astype(np.int64) % 180
+                b = np.floor((np.arctan2(cy, cx) - yaw + math.pi) / math.radians(2.0)).astype(np.int64) % 180
                 through = (rng >= self.min_range) & (rng + self.clear_margin < far[b])
-                score[cand[through]] = np.maximum(score[cand[through]] - self.miss, self.bottom)
-        return points[obstacle]
+                score[cand[through]] = np.maximum(score[cand[through]] - self.through_miss, self.bottom)
 
     def occupancy(self):
         """-> (data int8 [rows y, cols x], corner x, corner y) cropped to what has been judged, or None."""
@@ -127,8 +156,27 @@ class ObstacleGrid:
         out[score > self.occupied_at] = OBSTACLE   # (a few obstacle votes, not yet enough: still unknown)
         return out.T.copy(), self.origin[0] + x0 * self.cell, self.origin[1] + y0 * self.cell
 
+    def near(self, xy, reach=5.0):
+        """Centres (n, 2) of the cells voted an obstacle within `reach` metres of xy: what a navigator
+        needs now, without waiting for the whole grid to be sent.                     (new in v56)"""
+        if self.origin is None:
+            return np.zeros((0, 2))
+        i0, j0 = int((xy[0] - self.origin[0]) / self.cell), int((xy[1] - self.origin[1]) / self.cell)
+        k = int(reach / self.cell)
+        a, b = max(0, i0 - k), max(0, j0 - k)
+        i, j = np.nonzero(self.score[a:i0 + k + 1, b:j0 + k + 1] > self.occupied_at)
+        return np.column_stack([self.origin[0] + (a + i + 0.5) * self.cell, self.origin[1] + (b + j + 0.5) * self.cell])
+
     def obstacle_cells(self):
         return int((self.score > self.occupied_at).sum())
+
+
+def far_by_bearing(bearing, dist):
+    """The furthest reading in each of 180 two-degree directions -> float32 (180,)."""
+    bins = np.floor((np.asarray(bearing) + math.pi) / math.radians(2.0)).astype(np.int64) % 180
+    far = np.zeros(180, np.float32)
+    np.maximum.at(far, bins, np.asarray(dist, np.float32))
+    return far
 
 
 def quat_to_matrix(x, y, z, w):
@@ -164,16 +212,41 @@ def main():
                 ground_tol=float(p('ground_tol', 0.05).value), ground_slope=float(p('ground_slope', 0.03).value),
                 max_height=float(p('max_height', 0.60).value), drop_depth=float(p('drop_depth', 0.15).value),
                 min_points=int(p('min_points', 3).value), hit=float(p('hit', 0.7).value),
-                miss=float(p('miss', 0.35).value), occupied_at=float(p('occupied_at', 1.5).value))
+                miss=float(p('miss', 0.35).value), occupied_at=float(p('occupied_at', 1.5).value),
+                through_miss=float(p('through_miss', 0.35).value), clear_margin=float(p('clear_margin', 0.30).value))
+            self.pgrid = self.profiler = self.base_cam = None
+            self.base_frame = p('base_frame', 'base_link').value
+            profile_topic = p('profile_topic', '/camera/profile_grid').value
+            if bool(p('profile', True).value):
+                try:
+                    import depth_terrain
+                    import terrain_profile
+                    self.profiler = terrain_profile.TerrainProfile(max_range=self.grid.max_range,
+                                                                   ground_bias_deg=float(p('ground_bias_deg', 0.0).value))
+                    self.pitch = 0.0                         # the car's nose-up tilt (imu_attitude.py), for ramps
+                    try:
+                        from std_msgs.msg import Float32
+                        self.create_subscription(Float32, p('pitch_topic', '/car/pitch_deg').value,
+                                                 lambda m: setattr(self, 'pitch', math.radians(m.data)), 10)
+                    except Exception:                        # without it ramps are judged against the car, as before
+                        pass
+                    self.pgrid = depth_terrain.ProfileGrid(size_m=self.grid.n * self.grid.cell, cell=self.grid.cell)
+                    self.profile_pub = self.create_publisher(OccupancyGrid, profile_topic, 2)
+                except Exception as e:                       # the obstacle grid must not die with it
+                    self.get_logger().error(f'Slopes and drops layer NOT started: {e}')
             self.info = None
             self.last = 0.0
             self.used = self.skipped = 0
             self.frame_used = None
+            self.first_try = None
+            self.frame_wait = float(p('frame_wait_s', 15.0).value)
             self.told = set()
             self.tf = Buffer()
             self.listener = TransformListener(self.tf, self)
             self.grid_pub = self.create_publisher(OccupancyGrid, p('grid_topic', '/camera/obstacle_grid').value, 2)
             self.points_pub = self.create_publisher(PointCloud2, p('points_topic', '/camera/obstacle_points').value, 2)
+            self.near_pub = self.create_publisher(PointCloud2, p('near_topic', '/camera/obstacles_near').value, 2)   # v56: for the navigator
+            self.near_reach = float(p('near_reach', 5.0).value)
             self.create_subscription(CameraInfo, p('info_topic', '/oak/stereo/camera_info').value,
                                      lambda m: setattr(self, 'info', m), qos_profile_sensor_data)
             self.create_subscription(Image, p('depth_topic', '/oak/stereo/image_raw').value,
@@ -191,7 +264,13 @@ def main():
 
         def transform(self, source, stamp):
             """-> (frame, rotation 3x3, translation) taking camera points into the grid frame, or None."""
-            frames = [self.frame_used] if self.frame_used else self.frames
+            if self.frame_used:
+                frames = [self.frame_used]
+            else:
+                # The grid stays in the frame it starts in, so give the map frame time to appear
+                # (SLAM starts a few seconds after the camera in a replay) before settling for odom.
+                self.first_try = self.first_try or time.monotonic()
+                frames = self.frames if time.monotonic() - self.first_try > self.frame_wait else self.frames[:1]
             for frame in frames:
                 for when in (Time.from_msg(stamp), Time()):          # at the image's time, else the newest
                     try:
@@ -233,11 +312,50 @@ def main():
             in_map = pts.astype(np.float64) @ rot.T + trans
             obstacles = self.grid.update(in_map, trans[:2])
             self.used += 1
+            if self.pgrid is not None:
+                try:
+                    self.profile_step(pts, msg)
+                except Exception as e:
+                    self.once('profile', f'Slopes and drops layer failed on a picture and is skipped: {e}')
             header = msg.header
             header.frame_id = frame
             self.points_pub.publish(make_cloud(obstacles.astype(np.float32), header))
+            near = self.grid.near(trans[:2], self.near_reach)            # the VOTED obstacles round the car, with every picture
+            self.near_pub.publish(make_cloud(np.column_stack([near, np.zeros(len(near))]).astype(np.float32), header))
+
+        def profile_step(self, pts, msg):
+            """One depth picture -> terrain_profile's fan -> votes on the map."""
+            if self.base_cam is None:                        # where the camera sits on the car (fixed)
+                if not self.tf.can_transform(self.base_frame, msg.header.frame_id, Time()):
+                    return
+                t = self.tf.lookup_transform(self.base_frame, msg.header.frame_id, Time()).transform
+                q, v = t.rotation, t.translation
+                self.base_cam = (quat_to_matrix(q.x, q.y, q.z, q.w), np.array([v.x, v.y, v.z]))
+            car = self.transform(self.base_frame, msg.header.stamp)       # where the car is on the map
+            if car is None or car[0] != self.frame_used:
+                return
+            _, rot, trans = car
+            in_car = pts.astype(np.float64) @ self.base_cam[0].T + self.base_cam[1]
+            out = self.profiler.classify(in_car, getattr(self, 'pitch', 0.0))
+            self.pgrid.update(out, trans[0], trans[1], math.atan2(rot[1, 0], rot[0, 0]))
+
+        def publish_one(self, pub, out):
+            data, x0, y0 = out
+            g = OccupancyGrid()
+            g.header.stamp = self.get_clock().now().to_msg()
+            g.header.frame_id = self.frame_used or self.frames[0]
+            g.info.resolution = self.grid.cell
+            g.info.height, g.info.width = data.shape
+            g.info.origin.position.x, g.info.origin.position.y = float(x0), float(y0)
+            g.info.origin.orientation.w = 1.0
+            g.data = data.reshape(-1).tolist()
+            pub.publish(g)
 
         def publish_grid(self):
+            if self.pgrid is not None:
+                prof = self.pgrid.occupancy()
+                if prof is not None:
+                    self.publish_one(self.profile_pub, prof)
             out = self.grid.occupancy()
             if out is None:
                 return
@@ -257,6 +375,11 @@ def main():
                 self.once('none', 'No depth images yet. Is the camera running (camera:=true)?')
                 return
             self.get_logger().info(f'{self.used} depth frames used so far, {self.grid.obstacle_cells()} obstacle cells.')
+            if self.pgrid is not None and self.pgrid.pictures:
+                c = self.pgrid.counts()
+                self.get_logger().info(
+                    f'slopes and drops: {self.pgrid.pictures} pictures; cells flat {c["flat"]}, ramp {c["ramp"]}, '
+                    f'step up {c["step"]}, drop {c["drop"]}, ground not seen {c["no_ground"]}')
             if self.grid.outside > 10000:
                 self.once('outside', f'The car has left the {self.grid.n * self.grid.cell:.0f} m grid: '
                                      'points beyond it are ignored (size_m in config/fusion.yaml).')

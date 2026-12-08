@@ -41,15 +41,21 @@ DEFAULTS = {'gps_delay_s': 0.3, 'antenna_x': 0.186, 'antenna_y': 0.050, 'gps_xy_
             'speed_to_erpm_gain': 4179.23, 'speed_to_erpm_offset': 256.33}
 
 
+SETTINGS_IN = {'config/map_filter.yaml': ('gps_delay_s', 'antenna_x', 'antenna_y', 'gps_xy_std', 'xy_std', 'open_xy_std',
+                                          'min_points', 'min_sectors', 'align_freeze_std_deg'),
+               'config/fusion.yaml': ('wheel_model_speed_scale', 'speed_to_erpm_gain', 'speed_to_erpm_offset')}
+
+
 def read_settings():
-    """The car's own settings, from the config files next to this script (defaults if missing)."""
+    """The car's own settings, from the config files next to this script (defaults if missing).
+    Each one is read from the file it belongs to: fusion.yaml has a min_points of its own."""
     s = dict(DEFAULTS)
-    for name in ('config/map_filter.yaml', 'config/fusion.yaml'):
+    for name, keys in SETTINGS_IN.items():
         try:
             text = open(os.path.join(HERE, name)).read()
         except OSError:
             continue
-        for key in DEFAULTS:
+        for key in keys:
             m = re.search(r'^\s*%s:\s*([-+0-9.eE]+)' % re.escape(key), text, re.M)
             if m:
                 s[key] = float(m.group(1))
@@ -210,6 +216,7 @@ def load(bag):
 class Report:
     def __init__(self):
         self.lines, self.marks, self.suggest = [], {'ok': 0, 'LOOK': 0, 'BAD': 0}, []
+        self.from_gps = False          # True while the checks that lean on GPS run
 
     def head(self, text):
         self.lines.append('\n' + text)
@@ -219,17 +226,22 @@ class Report:
             self.marks[mark] += 1
         self.lines.append(('  %-4s ' % (mark or '')) + text)
 
-    def tune(self, text):
-        self.suggest.append(text)
+    def tune(self, text, needs_gps=False):
+        """needs_gps: the suggestion was worked out from GPS, so it only counts if GPS fitted the drive."""
+        self.suggest.append((text, needs_gps or self.from_gps))
 
 
 def check_rates(d, rep):
     rep.head('1. The recording')
     expect = {'/odometry/map': (25, 0.3), '/odometry/local': (25, 0.3), '/odom/with_cov': (30, 0.3),
               '/imu/data': (80, 0.2), '/fix': (0.8, 2.5)}       # /slam/pose only arrives while the car moves
+    whole = max([float(d[t][-1, 0]) for t in WIDTH if len(d[t])] or [0.0])
     for topic in ('/odometry/map', '/odometry/local', '/odom/with_cov', '/imu/data', '/slam/pose', '/fix',
                   '/gps/map_pose', '/gps/map_heading'):
         a = d[topic]
+        if topic.startswith('/gps/'):                      # these only arrive while GPS is in use
+            rep.say('%-18s %d in the whole recording' % (topic, len(a)))
+            continue
         if len(a) < 2:
             rep.say('%-18s none recorded' % topic, 'BAD' if topic in expect else None)
             continue
@@ -239,6 +251,7 @@ def check_rates(d, rep):
         if topic in expect:
             mark = 'ok' if rate >= expect[topic][0] and gap <= expect[topic][1] else 'LOOK'
         rep.say('%-18s %6.1f per second, longest gap %.2f s' % (topic, rate, gap), mark)
+    del whole
     slow = d['/odometry/map']
     if len(slow) > 2 and float(np.diff(slow[:, 0]).max()) > 0.3:
         rep.tune('Filter 2 stopped for %.1f s at some point: check the Pi\'s load during the drive '
@@ -463,28 +476,46 @@ def check_filter(d, rep, s, gps, shape):
     out = {}
     if len(f) < 10:
         return out
+    # SLAM's own corrections (loop closures, or a wrong match): its position moves further than the car did
+    hops = []
+    if len(slam) > 3:
+        own = np.hypot(np.diff(at(loc, slam[:, 0], 1)), np.diff(at(loc, slam[:, 0], 2))) if len(loc) > 10 else 0
+        size = np.hypot(np.diff(slam[:, 1]), np.diff(slam[:, 2])) - own
+        hops = [(float(slam[i + 1, 0]), float(size[i])) for i in np.where(size > 0.5)[0]]
+    out['hops'] = hops
+    at_hop = lambda t: any(abs(t - h) < 1.5 for h, _ in hops)
+
     dt = np.diff(f[:, 0])
     step = np.hypot(np.diff(f[:, 1]), np.diff(f[:, 2]))
     speed = np.maximum(np.abs(f[:-1, 4]), np.abs(f[1:, 4]))
     extra = step - 1.5 * speed * dt - 0.02
     jumps = np.where(extra > 0.25)[0]
     out['jumps'] = [(float(f[i + 1, 0]), float(step[i])) for i in jumps]
+    unexplained = [(t, x) for t, x in out['jumps'] if not at_hop(t)]
     if len(jumps) == 0:
         rep.say('position: no sudden jumps (largest step beyond what speed explains: %.2f m)' % max(extra.max(), 0),
                 'ok')
+    elif not unexplained:
+        rep.say('position: %d sudden move(s), biggest %.2f m, all at moments SLAM corrected itself (%s). That is SLAM '
+                'straightening its map; look at the map to see whether it was right.' % (
+                    len(jumps), step[jumps].max(), ', '.join('%.0f s' % t for t, _ in hops[:6])), 'LOOK')
     else:
-        near = sum(1 for t, _ in out['jumps'] if gps.get('in_use_at') is not None and abs(t - gps['in_use_at']) < 3)
-        rep.say('position: %d sudden jumps, biggest %.2f m; at %s%s' % (
-            len(jumps), step[jumps].max(), ', '.join('%.0f s' % t for t, _ in out['jumps'][:6]),
-            ' (%d of them when GPS joined)' % near if near else ''), 'BAD' if step[jumps].max() > 1 else 'LOOK')
+        near = sum(1 for t, _ in unexplained if gps.get('in_use_at') is not None and abs(t - gps['in_use_at']) < 3)
+        big = max(x for _, x in unexplained)
+        rep.say('position: %d sudden jumps that SLAM does not explain, biggest %.2f m; at %s%s' % (
+            len(unexplained), big, ', '.join('%.0f s' % t for t, _ in unexplained[:6]),
+            ' (%d of them when GPS joined)' % near if near else ''), 'BAD' if big > 1 else 'LOOK')
     if len(imu) > 100:
         turned = np.interp(f[:, 0], imu[:, 0], np.concatenate([[0], np.cumsum(imu[1:, 1] * np.diff(imu[:, 0]))]))
         k = max(1, int(round(0.5 / max(float(np.median(dt)), 1e-3))))
         yaw = np.unwrap(f[:, 3])
         twist = np.degrees(np.abs((yaw[k:] - yaw[:-k]) - (turned[k:] - turned[:-k])))
-        out['yaw_twist'] = float(twist.max())
-        rep.say('heading: moves at most %.1f deg in half a second beyond what the gyro measured' % twist.max(),
-                'ok' if twist.max() < 3 else ('LOOK' if twist.max() < 8 else 'BAD'))
+        calm = np.array([not at_hop(t) for t in f[k:, 0]]) if hops else np.ones(len(twist), bool)
+        worst = float(twist[calm].max()) if calm.any() else 0.0
+        out['yaw_twist'] = worst
+        rep.say('heading: moves at most %.1f deg in half a second beyond what the gyro measured%s' % (
+            worst, '' if not hops else ' (%.1f deg at SLAM\'s corrections)' % twist.max()),
+            'ok' if worst < 3 else ('LOOK' if worst < 8 else 'BAD'))
     if len(loc) > 10:
         t = f[:, 0][(f[:, 0] >= loc[0, 0]) & (f[:, 0] <= loc[-1, 0])]
         cy = yaw_at(f, t) - yaw_at(loc, t)
@@ -499,12 +530,16 @@ def check_filter(d, rep, s, gps, shape):
             old_x = np.cos(cy[:-k]) * lx[k:] - np.sin(cy[:-k]) * ly[k:] + cx[:-k]
             old_y = np.sin(cy[:-k]) * lx[k:] + np.cos(cy[:-k]) * ly[k:] + cyy[:-k]
             shift = np.hypot(px - old_x, py - old_y)
-            out['corr_1s'] = float(shift.max())
-            out['corr_t'] = float(t[k:][int(np.argmax(shift))])
+            calm = np.array([not at_hop(u) for u in t[k:]]) if hops else np.ones(len(shift), bool)
+            worst = float(shift[calm].max()) if calm.any() else 0.0
+            out['corr_1s'] = worst
+            out['corr_t'] = float(t[k:][calm][int(np.argmax(shift[calm]))]) if calm.any() else 0.0
             rep.say('map -> odom correction: moves the car on the map by at most %.2f m in any one second (at %.0f s; '
-                    'typical %.3f m); heading corrected by %.1f deg over the drive' % (
-                        shift.max(), out['corr_t'], np.median(shift), math.degrees(abs(cy[-1] - cy[0]))),
-                    'ok' if shift.max() < 0.5 else ('LOOK' if shift.max() < 1.5 else 'BAD'))
+                    'typical %.3f m)%s; heading corrected by %.1f deg over the drive' % (
+                        worst, out['corr_t'], np.median(shift),
+                        '' if not hops else ', and %.2f m at SLAM\'s corrections' % shift.max(),
+                        math.degrees(abs(cy[-1] - cy[0]))),
+                    'ok' if worst < 0.5 else ('LOOK' if worst < 1.5 else 'BAD'))
     if len(slam) > 5:
         m = (slam[:, 0] >= f[0, 0]) & (slam[:, 0] <= f[-1, 0])
         ds = np.hypot(at(f, slam[m, 0], 1) - slam[m, 1], at(f, slam[m, 0], 2) - slam[m, 2])
@@ -519,20 +554,18 @@ def check_filter(d, rep, s, gps, shape):
         if (~sure).any():
             rep.say('distance filter 2 <-> SLAM on open ground:        typical %.2f m, worst %.2f m' % (
                 np.median(ds[~sure]), ds[~sure].max()))
-        sx = slam[m]
-        if len(sx) > 3:
-            own = np.hypot(np.diff(at(loc, sx[:, 0], 1)), np.diff(at(loc, sx[:, 0], 2))) if len(loc) > 10 else 0
-            hop = np.hypot(np.diff(sx[:, 1]), np.diff(sx[:, 2])) - own
-            bad = (hop > 0.5) & sure[1:]
-            out['slam_hops'] = int(bad.sum())
-            rep.say('SLAM position hops over 0.5 m (beyond the car\'s own motion) while trusted: %d%s' % (
-                bad.sum(), '' if not bad.any() else ', biggest %.1f m at %.0f s' % (
-                    hop[bad].max(), sx[1:][bad][int(np.argmax(hop[bad])), 0])), 'ok' if not bad.any() else 'LOOK')
-            if bad.any():
-                rep.tune('SLAM jumped %d times while it was being trusted at %.2f m. Raise min_points (now %d) and/or '
-                         'min_sectors (now %d) in map_filter.yaml so open ground is recognised sooner, e.g. '
-                         'min_points: %d, min_sectors: %d.' % (bad.sum(), s['xy_std'], s['min_points'], s['min_sectors'],
-                                                               int(s['min_points'] * 1.5), int(s['min_sectors']) + 1))
+        bad = [(t, x) for t, x in hops if bool(np.interp(t, slam[:, 0], (slam[:, 4] < 0.5 * (s['xy_std'] + s['open_xy_std'])).astype(float)) > 0.5)]
+        out['slam_hops'] = len(bad)
+        rep.say('SLAM corrections over 0.5 m (beyond the car\'s own motion) while trusted: %d%s' % (
+            len(bad), '' if not bad else ', biggest %.1f m at %.0f s' % max((x, t) for t, x in bad)),
+            'ok' if not bad else 'LOOK')
+        if len(bad) > 3:
+            rep.tune('SLAM corrected itself %d times by more than 0.5 m while it was being trusted at %.2f m. If the map '
+                     'shows doubled walls, raise min_points (now %d) and/or min_sectors (now %d) in map_filter.yaml so '
+                     'open ground is recognised sooner, e.g. min_points: %d, min_sectors: %d.' % (
+                         len(bad), s['xy_std'], s['min_points'], s['min_sectors'],
+                         int(s['min_points'] * 1.5), int(s['min_sectors']) + 1))
+    rep.from_gps = True
     if len(gm) > 5:
         m = (gm[:, 0] >= f[0, 0]) & (gm[:, 0] <= f[-1, 0])
         g = gm[m]
@@ -565,7 +598,7 @@ def check_filter(d, rep, s, gps, shape):
         out['gps_spread'] = spread
         rep.say('   scatter of GPS around filter 2: %.2f m per direction' % spread)
     elif gps.get('in_use_at') is not None:
-        rep.say('GPS went IN USE but no /gps/map_pose was recorded.', 'LOOK')
+        rep.say('GPS was IN USE only briefly: %d positions were passed to the filter, too few to judge.' % len(gm))
     if len(gh) > 5:
         dy = np.degrees([wrap(a) for a in yaw_at(f, gh[:, 0]) - gh[:, 1]])
         out['head_bias'] = float(np.median(dy))
@@ -575,6 +608,7 @@ def check_filter(d, rep, s, gps, shape):
         if abs(np.median(dy)) >= 2:
             rep.tune('Filter 2\'s heading sits %+.1f deg from the GPS direction of travel on straights. That is the '
                      'SLAM map\'s heading against the GPS line-up; see the line-up check in section 5.' % np.median(dy))
+    rep.from_gps = False
     return out
 
 
@@ -607,12 +641,22 @@ def check_speed(d, rep, s):
         if m.sum() >= 3:
             rep.say('%-22s %8d %8.2f m/s %6.2f m/s %9.3f' % ('%.1f to %.1f m/s' % (a, min(b, w.max())), m.sum(),
                                                              w[m].mean(), g[m].mean(), g[m].mean() / w[m].mean()))
+    fast = w >= 1.5
+    out['fast'] = int(fast.sum())
+    if fast.sum() < 10:
+        k, ek = slope_through_zero(w, g)
+        out['scale'] = (k, ek)
+        rep.say('at these speeds GPS = x%.3f wheels (+/- %.3f); the car uses x%.3f' % (k, ek, scale_now))
+        rep.say('Driven too slowly to judge the wheels: this receiver reads low below about 1.5 m/s (on 2 Dec and '
+                '3 Dec alike). Hold 2 m/s and 3.5 m/s for a few seconds each for this check.', 'LOOK')
+        return out
+    w, g = w[fast], g[fast]
     k, ek = slope_through_zero(w, g)
     out['scale'] = (k, ek)
     res_scale = float(np.sqrt(np.mean((g - scale_now * w) ** 2)))
     res_off = float(np.sqrt(np.mean((g - (w + offset)) ** 2)))
-    rep.say('one factor for all speeds: GPS = x%.3f wheels (+/- %.3f). The car uses x%.3f.' % (k, ek, scale_now),
-            'ok' if abs(k - scale_now) < max(0.01, 2 * ek) else 'LOOK')
+    rep.say('from the %d steady seconds at 1.5 m/s and above: GPS = x%.3f wheels (+/- %.3f). The car uses x%.3f.' % (
+        fast.sum(), k, ek, scale_now), 'ok' if abs(k - scale_now) < max(0.01, 2 * ek) else 'LOOK')
     fitted = line(w, g) if np.ptp(w) > 1.0 else None
     if fitted:
         a, c, ea, ec = fitted
@@ -627,14 +671,15 @@ def check_speed(d, rep, s):
         elif abs(k - scale_now) >= max(0.01, 2 * ek):
             rep.tune('Try wheel_model_speed_scale: %.3f (was %.3f) in fusion.yaml.' % (k, scale_now))
     else:
-        rep.say('Only one speed was held steady, so a fixed part cannot be told from a factor.')
+        rep.say('Only one speed above 1.5 m/s was held steady, so a fixed part cannot be told from a factor.')
         if abs(k - scale_now) >= max(0.01, 2 * ek):
-            rep.tune('At the one speed driven, try wheel_model_speed_scale: %.3f (was %.3f); drive straights at '
-                     '1, 2 and 3.5 m/s to confirm.' % (k, scale_now))
+            rep.tune('At the one speed driven, try wheel_model_speed_scale: %.3f (was %.3f); hold 2 m/s and 3.5 m/s '
+                     'to confirm.' % (k, scale_now))
     return out
 
 
 def verdict(rep, s, gps, shape, filt):
+    rep.from_gps = True
     f2, sl = shape.get('/odometry/map'), shape.get('/slam/pose')
     lined_up = abs(shape.get('turn_diff', 0.0)) < 1.5
     if 'gps_noise' in shape and gps.get('in_use_at') is not None and lined_up:
@@ -666,11 +711,20 @@ def verdict(rep, s, gps, shape, filt):
         rep.say('Localizer 2 works, with points to look at (LOOK lines above).')
     else:
         rep.say('Localizer 2 behaved as it should on this drive.')
+    rep.from_gps = False
+    gps_fits = bool(f2) and f2['typ'] <= 2.0 and abs(f2['size'] - 1.0) <= 0.10
+    keep = [text for text, needs_gps in rep.suggest if gps_fits or not needs_gps]
+    dropped = len(rep.suggest) - len(keep)
     rep.head('Settings I would try (from this one drive; change one at a time and drive again)')
-    if not rep.suggest:
-        rep.say('Nothing: no setting stands out as wrong.')
-    for i, text in enumerate(rep.suggest, 1):
+    if f2 and not gps_fits:
+        rep.say('GPS did not fit the car\'s path on this drive (typically %.1f m off, size x%.2f), so nothing about '
+                'the wheels, the GPS timing or the line-up can be concluded from it; %d suggestion(s) that leaned on '
+                'GPS are left out. For those, drive at 2 m/s or more in the open.' % (f2['typ'], f2['size'], dropped))
+    if not keep:
+        rep.say('Nothing%s.' % (' else' if dropped else ': no setting stands out as wrong'))
+    for i, text in enumerate(keep, 1):
         rep.say('%d. %s' % (i, text))
+    rep.suggest = keep
 
 
 # ---------------------------------------------------------------- picture
@@ -738,9 +792,13 @@ def analyse(d, settings):
     check_drive(d, rep, still)
     gyro = check_gyro(d, rep, still)
     gps = check_gps(d, rep, still)
+    rep.from_gps = True
     shape = check_shape(d, rep, settings, gps)
+    rep.from_gps = False
     filt = check_filter(d, rep, settings, gps, shape)
+    rep.from_gps = True
     speed = check_speed(d, rep, settings)
+    rep.from_gps = False
     verdict(rep, settings, gps, shape, filt)
     return rep, {'gyro': gyro, 'gps': gps, 'shape': shape, 'filter': filt, 'speed': speed}
 

@@ -108,6 +108,8 @@ def main():
     any_publisher = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
                                durability=DurabilityPolicy.VOLATILE)
 
+    LOCALIZER2_TOPIC = ['/map']
+
     def message_type(key):
         if key == 'imu':
             return Bool
@@ -118,8 +120,8 @@ def main():
             from sensor_msgs.msg import LaserScan
             return LaserScan
         if key == 'localizer2':
-            from nav_msgs.msg import OccupancyGrid
-            return OccupancyGrid
+            from nav_msgs.msg import Odometry, OccupancyGrid
+            return Odometry if LOCALIZER2_TOPIC[0].startswith('/odometry') else OccupancyGrid
         from sensor_msgs.msg import CameraInfo
         return CameraInfo
 
@@ -134,7 +136,10 @@ def main():
                                 float(p('max_s', 60.0).value))
             self.start = time.monotonic()
             self.subs = {}
+            LOCALIZER2_TOPIC[0] = str(p('localizer2_topic', '/map').value)     # v65: /odometry/map on a saved map
             for key, _, topic in CHECKS:
+                if key == 'localizer2':
+                    topic = LOCALIZER2_TOPIC[0]
                 if key in self.cd.labels:
                     qos = latched if key == 'imu' else (qos_profile_sensor_data if key == 'lidar' else any_publisher)
                     self.subs[key] = self.create_subscription(
