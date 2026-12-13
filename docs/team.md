@@ -20,13 +20,13 @@ CSE - Computer Engineering
 # 
 
 ### Yozawin Sanguansin
-MAE - 
+MAE - Mechanical Engineering
 
 
 #
 
 ### Spencer O'Keefe
-MAE - 
+MAE - Mechanical Engineering
 
 
 #
