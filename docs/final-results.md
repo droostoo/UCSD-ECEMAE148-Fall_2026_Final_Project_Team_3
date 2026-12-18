@@ -19,33 +19,10 @@ Our goal for this project was to create an autonomous emergency response robot t
 
 #
 
-![](imgs/s1.png)
-![](imgs/s2.png)
-![](imgs/s3.png)
-![](imgs/s4.png)
-![](imgs/s5.png)
-![](imgs/s6.png)
-![](imgs/s7.png)
-![](imgs/s8.png)
-![](imgs/s9.png)
-![](imgs/s10.png)
-![](imgs/s11.png)
-![](imgs/s12.png)
+[Check out the sensor fusion](pdfs/sensors.pdf)
 
+[Learn more about the map layers](pdfs/Plaza_Atlas.pdf)
 
-#
-
-
-![](imgs/m1.png)
-![](imgs/m2.png)
-![](imgs/m3.png)
-![](imgs/m4.png)
-![](imgs/m5.png)
-![](imgs/m6.png)
-![](imgs/m7.png)
-![](imgs/m8.png)
-![](imgs/m9.png)
-![](imgs/m10.png)
 
 
 ### Map Layers
