@@ -48,8 +48,10 @@ Our goal for this project was to create an autonomous emergency response robot t
 #### This is where we started:
 
 
-|<img src="imgs/chassis.jpg" alt="" width="35%"> |  <img src="imgs/wood_plate.jpg" alt="" width="20%"> |
+| <img src="imgs/chassis.jpg" alt="" width="35%"> |  <img src="imgs/wood_plate.jpg" alt="" width="20%"> |
 
+#### This is where we ended:
 
+[See our video demos here. Each image is a youtube link.](video_demos.md)
 
 ![](imgs/12-1_Gantt_chart.png)
